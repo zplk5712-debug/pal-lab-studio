@@ -709,6 +709,12 @@
   padding: 3px 9px;
 }
 
+.home-mode-tag--dev {
+  color: #fbbf24;
+  background: rgba(251,191,36,0.1);
+  border-color: rgba(251,191,36,0.3);
+}
+
 
 /* 오른쪽 비주얼 패널 */
 .home-panel--visual {
@@ -1351,6 +1357,12 @@
   border: 1px solid rgba(71, 85, 105, 0.64);
 }
 
+.tool-badge--dev {
+  background: rgba(120, 53, 15, 0.6);
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
 .tool-badge--active {
   background: rgba(8, 56, 44, 0.84);
   color: #86efac;
@@ -1624,6 +1636,33 @@
 .field {
   display: grid;
   gap: 4px;
+}
+
+.vacuum-pressure-input {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vacuum-pressure-input input {
+  flex: 1.4;
+  min-width: 0;
+}
+
+.vacuum-pressure-input select {
+  flex: 1;
+  min-width: 0;
+}
+
+.vacuum-pressure-input__times {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.vacuum-pressure-input__unit {
+  color: var(--muted);
+  font-size: 14px;
+  white-space: nowrap;
 }
 
 .card--input .form {
@@ -4172,6 +4211,33 @@
 .load-model-viewer-view-buttons button:hover {
   border-color: rgba(125, 211, 252, 0.6);
   background: rgba(15, 23, 42, 0.9);
+}
+
+.load-model-viewer-view-buttons button.is-active {
+  border-color: #5eead4;
+  background: rgba(94, 234, 212, 0.18);
+  color: #5eead4;
+}
+
+.vacuum-flat-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vacuum-flat-view__svg {
+  width: 100%;
+  max-width: 480px;
+  height: auto;
+  background: #0b1220;
+  border-radius: 12px;
+  margin: 0 auto;
+}
+
+.vacuum-flat-view__zoom-controls {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .load-model-viewer-legend {
@@ -7566,5 +7632,65 @@
 
 .vacuum-layout-diagram__label--gauge {
   fill: #facc15;
+}
+
+.vacuum-sim__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.vacuum-sim__swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.vacuum-sim__label--strong {
+  fill: #f8fafc;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* Vacuum Calculator: 넓은 우측(시각 자료)/좁은 좌측(설정값) 2열 레이아웃 */
+.vacuum-layout {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.6fr) minmax(480px, 1.4fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.vacuum-layout__left {
+  display: grid;
+  gap: 18px;
+}
+
+.vacuum-layout__right {
+  display: grid;
+  gap: 18px;
+  position: sticky;
+  top: 16px;
+}
+
+@media (max-width: 1024px) {
+  .vacuum-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .vacuum-layout__right {
+    position: static;
+  }
+}
+
+.vacuum-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 

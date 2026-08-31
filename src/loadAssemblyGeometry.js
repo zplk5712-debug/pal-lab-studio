@@ -3,6 +3,17 @@ import { loadOcct } from "./thermal/stepParser";
 function extractPartMeshes(result) {
   const parts = [];
 
+  // STEP 조립체에서는 같은 부품(예: 볼트, 플랜지)이 여러 개 들어있어 mesh 이름이 중복되는 경우가
+  // 많습니다. 이름을 그대로 쓰면 React key 충돌로 목록/뷰가 누락되거나 겹쳐 렌더링되고,
+  // 이름을 키로 쓰는 메트릭 Map(meshMetricsByName)도 같은 이름 부품이 하나로 뭉개집니다.
+  // 그래서 중복 이름에는 " #2", " #3"처럼 순번을 붙여 항상 고유하게 만듭니다.
+  const nameCounts = new Map();
+  function uniqueName(base) {
+    const count = (nameCounts.get(base) ?? 0) + 1;
+    nameCounts.set(base, count);
+    return count === 1 ? base : `${base} #${count}`;
+  }
+
   (result.meshes ?? []).forEach((mesh, index) => {
     const positions = mesh.attributes?.position?.array;
     const triangleIndex = mesh.index?.array;
@@ -12,7 +23,7 @@ function extractPartMeshes(result) {
     }
 
     parts.push({
-      name: mesh.name?.trim() || `부품 ${index + 1}`,
+      name: uniqueName(mesh.name?.trim() || `부품 ${index + 1}`),
       positions: new Float32Array(positions),
       index: new Uint32Array(triangleIndex),
     });
@@ -32,7 +43,7 @@ function computeBBox(parts) {
 
       if (!bbox) {
         bbox = { x: [x, x], y: [y, y], z: [z, z] };
-        return;
+        continue;
       }
 
       bbox.x[0] = Math.min(bbox.x[0], x);
@@ -69,12 +80,12 @@ function countTriangles(result) {
   return (result.meshes ?? []).reduce((sum, mesh) => sum + (mesh.index?.array?.length ?? 0) / 3, 0);
 }
 
-export async function parseStepPartsForViewer(arrayBuffer) {
+export async function parseStepPartsForViewer(arrayBuffer, qualityTiers = QUALITY_TIERS) {
   const occt = await loadOcct();
 
   let result = null;
 
-  for (const quality of QUALITY_TIERS) {
+  for (const quality of qualityTiers) {
     let attempt = null;
 
     try {

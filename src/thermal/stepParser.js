@@ -5,10 +5,30 @@
 
 let occtModule = null;
 
+async function loadOcctOnce() {
+  const { default: initOcct } = await import("occt-import-js");
+  return initOcct({ locateFile: (f) => `/${f}` });
+}
+
+// 개발 서버가 막 재시작됐거나 브라우저 탭이 오래 열려있던 직후에는, 모듈/WASM을 내려받는
+// 네트워크 요청이 일시적으로 실패("Failed to fetch")할 수 있습니다. 이 경우 곧바로 사용자
+// 에러로 보여주지 않고 한 번 더 시도해, 일시적 실패와 실제 파일 문제를 구분합니다.
 export async function loadOcct() {
   if (occtModule) return occtModule;
-  const { default: initOcct } = await import("occt-import-js");
-  occtModule = await initOcct({ locateFile: (f) => `/${f}` });
+
+  try {
+    occtModule = await loadOcctOnce();
+  } catch {
+    try {
+      occtModule = await loadOcctOnce();
+    } catch (retryErr) {
+      throw new Error(
+        "3D 처리 엔진(occt-import-js)을 불러오지 못했습니다. 페이지를 새로고침(Ctrl+Shift+R)한 뒤 " +
+          `다시 시도해 주세요. (${retryErr instanceof Error ? retryErr.message : String(retryErr)})`,
+      );
+    }
+  }
+
   return occtModule;
 }
 

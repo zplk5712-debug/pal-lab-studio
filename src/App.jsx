@@ -202,7 +202,7 @@ const TOOLS = [
     id: "vacuum",
     title: "진공 계산",
     description: "STEP 파일을 분석해 진공 경계면 표면적을 계산하고, 초고진공 달성을 위한 러핑·터보·이온펌프 세트와 배이킹 프로세스를 설계합니다.",
-    status: "사용 가능",
+    status: "개발중",
     caption: "Vacuum Calculator",
     actionLabel: "열기",
   },
@@ -498,7 +498,7 @@ export default function App() {
                 <span className="home-mode-title">진공 계산</span>
                 <span className="home-mode-desc">STEP 업로드 → 진공 경계면 분석, 펌프 세트·배이킹 설계</span>
               </span>
-              <span className="home-mode-tag">ACTIVE</span>
+              <span className="home-mode-tag home-mode-tag--dev">개발중</span>
               <span className="home-mode-arrow">→</span>
             </div>
             <div className="home-mode-item" onClick={() => setPage("thermal")} onMouseEnter={() => preloadPage("thermal")} onFocus={() => preloadPage("thermal")}>
@@ -613,7 +613,7 @@ export default function App() {
                     <span className="tool-card__caption">{tool.caption}</span>
                     <h3>{tool.title}</h3>
                   </div>
-                  <span className={`tool-badge${isActiveTool ? " tool-badge--active" : ""}`}>
+                  <span className={`tool-badge${tool.status === "개발중" ? " tool-badge--dev" : isActiveTool ? " tool-badge--active" : ""}`}>
                     {tool.status}
                   </span>
                 </div>
