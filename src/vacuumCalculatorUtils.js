@@ -1,15 +1,19 @@
 // 진공 계산 프로그램의 핵심 물리 계산 로직.
 // 압력은 항상 Torr(가속기 진공 실무 관례) / 배기속도는 L/s / 배관 치수는 cm / 시간은 hour로 통일합니다.
 import {
+  BAKE_COOLING_JACKET_TAU_FRACTION,
+  BAKE_COOLING_WALL_TAU_FRACTION,
   BAKING_MAX_REDUCTION_FACTOR,
   BAKING_REFERENCE_DOSE_HOURS_AT_120C,
   DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
   ION_PUMPS,
+  ION_PUMP_CONDITIONING,
   ION_PUMP_COOLDOWN_TAU_HOURS,
   ION_PUMP_HEATING_RAMP_MINUTES,
   ION_PUMP_HEATING_TARGET_TEMP_C,
   ION_PUMP_PORT_NOMINAL_LENGTH_CM,
   ION_PUMP_SPECIES_FACTOR,
+  ION_PUMP_SPEED_VS_PRESSURE,
   ION_PUMP_STARTUP_OUTGASSING,
   LEAK_RATE_BY_SEAL,
   NEG_PUMP,
@@ -22,9 +26,12 @@ import {
   PUMP_OVERSPEC_FACTOR,
   ROOM_AMBIENT_TEMP_C,
   ROUGHING_PUMPS,
+  SIMULATION_OUTPUT_INTERVAL_HOURS,
+  SIMULATION_TIME_STEP_HOURS,
   TURBO_DETACH_PRESSURE_TORR,
   TURBO_H2_COMPRESSION_REFERENCE_TORR,
   TURBO_PUMPS,
+  TURBO_VALVE_CLOSE_RAMP_HOURS,
   VACUUM_PROCESS_DEFAULTS,
 } from "./vacuumCalculatorData";
 
@@ -91,6 +98,38 @@ export function ionPumpEffectiveSpeed(pumpSpeedLps, portInsideDiameterMm) {
   const diameterCm = portInsideDiameterMm / 10;
   const portConductance = tubeConductance(diameterCm, ION_PUMP_PORT_NOMINAL_LENGTH_CM);
   return effectivePumpingSpeed(pumpSpeedLps, portConductance);
+}
+
+// 이온펌프 배기속도의 압력 의존 비율(정격 대비, 0~1). ION_PUMP_SPEED_VS_PRESSURE 표를
+// log10(P) 기준 선형 보간합니다. 범위 밖은 양 끝값을 그대로 씁니다.
+export function ionPumpPressureSpeedFactor(pressureTorr) {
+  const table = ION_PUMP_SPEED_VS_PRESSURE;
+  if (!(pressureTorr > 0)) {
+    return table[0][1];
+  }
+  const logP = Math.log10(pressureTorr);
+  if (logP <= Math.log10(table[0][0])) {
+    return table[0][1];
+  }
+  for (let i = 1; i < table.length; i += 1) {
+    const logHi = Math.log10(table[i][0]);
+    if (logP <= logHi) {
+      const logLo = Math.log10(table[i - 1][0]);
+      const ratio = (logP - logLo) / (logHi - logLo);
+      return table[i - 1][1] + (table[i][1] - table[i - 1][1]) * ratio;
+    }
+  }
+  return table[table.length - 1][1];
+}
+
+// 이온펌프 컨디셔닝 배수(0.5 → 1, τ 6h). 켠 직후에는 정격의 절반 정도만 내다가 가동 시간이
+// 쌓이며 정격에 수렴합니다. 켜지기 전(음수/비유한)은 0.
+export function ionPumpConditioningFactor(hoursSinceActivation) {
+  if (!Number.isFinite(hoursSinceActivation) || hoursSinceActivation < 0) {
+    return 0;
+  }
+  const { initialFraction, tauHours } = ION_PUMP_CONDITIONING;
+  return 1 - (1 - initialFraction) * Math.exp(-hoursSinceActivation / tauHours);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,31 +469,72 @@ export function calculateIonPumpLayout({
 // ---------------------------------------------------------------------------
 // 통합 진공도 시뮬레이션 - 전체 공정을 하나로 이어붙인 P(t)
 // ---------------------------------------------------------------------------
+//
+// ⭐ 2026-12 개정 (베이크 냉각·터보→이온펌프 전환 구간이 현장보다 급락하던 문제):
+//  1) 준정적 P=Q/S를 단계당 40샘플(유지 48h면 1.2h 간격)로 찍던 방식을, V·dP/dt = Q − S(P)·P
+//     암시적 오일러 적분(dt = SIMULATION_TIME_STEP_HOURS)으로 바꿨습니다. 매 스텝 S(P)를 새
+//     압력으로 자기일관되게 풀기 때문에, "직전 샘플 압력으로 터보 H2 배수를 정하던" 한 스텝
+//     지연(베이크 전 터보 구간 지그재그의 원인)이 없어집니다. (참고: 이 계의 V/S는 1초 미만
+//     이라 적분 결과는 순간순간 Q/S 평형과 거의 같습니다 — 곡선 모양은 아래 2~5의 물리가 정함)
+//  2) 터보 해체를 "냉각 단계 이후 + 이온펌프 ON + TURBO_DETACH_PRESSURE_TORR 이하"일 때만,
+//     TURBO_VALVE_CLOSE_RAMP_HOURS 램프로 닫습니다. 이온펌프 강제 기동은 없앴습니다(예전엔
+//     120°C 유지 중 31~35h에 압력만 보고 해체 + 이온펌프 강제 ON이 일어났음).
+//  3) 냉각 온도: 직선 → 재킷/벽 2단 1차 지연(bakeWallTemperatureDuringCooling).
+//  4) 이온펌프: 압력 의존 속도 곡선 × 컨디셔닝(0.5→1, τ 6h).
+//  5) 벌크 확산 버블 감쇠 τ 2h → 10h (vacuumCalculatorData.js).
 
-const SAMPLES_PER_STAGE = 40;
+const ROUGHING_SAMPLES = 40;
+const FINAL_STAGE_HOURS = 24;
+const PRESSURE_SOLVER_FLOOR_TORR = 1e-16;
+const PRESSURE_SOLVER_ITERATIONS = 60;
 
-function sampleStage({ name, startHour, durationHours, temperatureFn, activePumpLabel, pressureFn }) {
-  const points = [];
-  const safeDuration = Math.max(durationHours, 0.0001);
-  for (let i = 0; i <= SAMPLES_PER_STAGE; i += 1) {
-    const localHour = (safeDuration * i) / SAMPLES_PER_STAGE;
-    const t = startHour + localHour;
-    points.push({
-      t,
-      temperature: temperatureFn(localHour),
-      pressure: pressureFn(t, localHour),
-      activePumpSet: activePumpLabel,
-      stageName: name,
-    });
+// 히터를 끈 뒤(냉각 시작 기준 경과시간 h) 챔버 벽 온도. 재킷이 τj로 먼저 식고, 벽은 그 재킷을
+// τw로 따라가는 2단 1차 지연의 해석해입니다. 시작 순간 벽의 냉각 속도는 0(평평하게 시작)이고,
+// 냉각 시간이 지나도 약간 따뜻한 상태로 실내 온도에 점근합니다.
+export function bakeWallTemperatureDuringCooling(hoursSinceCoolingStart, holdTempC, ambientTempC, coolingDurationHours) {
+  const deltaT = holdTempC - ambientTempC;
+  const h = Math.max(0, hoursSinceCoolingStart);
+  if (!(coolingDurationHours > 0)) {
+    return ambientTempC;
   }
-  return points;
+  const tauJacket = coolingDurationHours * BAKE_COOLING_JACKET_TAU_FRACTION;
+  const tauWall = coolingDurationHours * BAKE_COOLING_WALL_TAU_FRACTION;
+  if (Math.abs(tauJacket - tauWall) < 1e-9) {
+    // 두 시정수가 같을 때의 극한형
+    return ambientTempC + deltaT * (1 + h / tauJacket) * Math.exp(-h / tauJacket);
+  }
+  const shape =
+    (tauJacket * Math.exp(-h / tauJacket) - tauWall * Math.exp(-h / tauWall)) / (tauJacket - tauWall);
+  return ambientTempC + deltaT * shape;
+}
+
+// 암시적 오일러 한 스텝: V·(P − P0)/dt + S(P)·P − Q = 0 을 P에 대해 풉니다.
+// S(P)·P는 P에 대해 단조 증가(터보 H2 배수·이온펌프 곡선 모두)라 해가 하나이므로, log(P)
+// 이분법으로 안정적으로 찾습니다. 상한 P0 + Q·dt/V 에서는 좌변이 항상 0 이상입니다.
+function solveImplicitPressureStep({ previousPressure, gasLoad, volumeLiters, dtSeconds, speedAt }) {
+  const capacity = volumeLiters / dtSeconds; // L/s
+  const residual = (p) => capacity * (p - previousPressure) + speedAt(p) * p - gasLoad;
+  let logLo = Math.log10(PRESSURE_SOLVER_FLOOR_TORR);
+  let logHi = Math.log10(Math.max(previousPressure + gasLoad / Math.max(capacity, 1e-30), PRESSURE_SOLVER_FLOOR_TORR * 10));
+  if (residual(10 ** logLo) >= 0) {
+    return 10 ** logLo;
+  }
+  for (let i = 0; i < PRESSURE_SOLVER_ITERATIONS; i += 1) {
+    const logMid = 0.5 * (logLo + logHi);
+    if (residual(10 ** logMid) > 0) {
+      logHi = logMid;
+    } else {
+      logLo = logMid;
+    }
+  }
+  return 10 ** (0.5 * (logLo + logHi));
 }
 
 // allStagesConfig: {
 //   volumeLiters, surfaces: [{areaCm2, materialKey}], roughingSpeedLps, turboSpeedLps,
 //   pipeDiameterCm, pipeLengthCm (터보-챔버 연결 배관), ionPumpSpeedLpsTotal,
 //   baking: { heating:{startTemp,targetTemp,duration}, holding:{temperature,duration}, cooling:{targetTemp,duration} },
-//   (터보+러핑 해체는 시각이 아니라 압력이 TURBO_DETACH_PRESSURE_TORR 이하로 내려가면 자동 발생)
+//   (터보 밸브는 냉각 단계 이후 + 이온펌프 ON + TURBO_DETACH_PRESSURE_TORR 이하에서 램프로 닫힘)
 //   targetPressureTorr,
 //   leakLoadTorrLps (선택, 기본 0) — 실제/버추얼 리크로 인한 상시 가스부하, 베이킹으로도 안 줄어듦
 // }
@@ -478,85 +558,42 @@ export function simulateFullVacuumProcess(config) {
 
   const { atmosphericPressureTorr, turboStartTorr, ionPumpActivationTorr } = VACUUM_PROCESS_DEFAULTS;
 
-  // ⭐ 실무 확인 반영: 이온펌프는 "유지(홀딩)" 또는 "냉각" 단계에서, 압력이
-  // ionPumpActivationTorr(2e-6 Torr) 이하로 내려갔을 때만 켭니다. 가열 중이나 러핑/터보
-  // 초기 배기 단계처럼 아직 압력이 안정되지 않은(벌크 확산 버블로 오르내릴 수 있는) 이른
-  // 시점에 켜지면, 막 켜진 이온펌프 자체의 아웃게싱(ionStartupLoad)이 그 시점의 낮은
-  // 가스부하에 비해 상대적으로 커서 압력이 순간적으로 튀어 오르는(스파이크) 비현실적인
-  // 결과가 나왔습니다.
-  // ⭐ "냉각"도 허용 이유: 유지 단계에서 2e-6 문턱을 못 넘고 냉각에 들어서야 넘는 경우가
-  // 있는데, 유지로만 제한하면 이온펌프가 자연 활성화될 기회를 영영 못 얻고, 그러다 터보
-  // 해체 압력(2e-8)에 먼저 도달해 두 사건이 겹쳐 지그재그가 나는 문제가 있었습니다. 냉각
-  // 중에는 온도가 단조 하강이라(벌크 버블처럼 오르내리는 구간이 아님) 조기 활성화 위험이
-  // 없습니다.
-  function shouldActivateIonPump(currentStageKey, currentPressure) {
-    return (
-      (currentStageKey === "holding" || currentStageKey === "cooling") && currentPressure <= ionPumpActivationTorr
-    );
-  }
-
   const turboConductance = tubeConductance(pipeDiameterCm, pipeLengthCm);
   const turboSeff = effectivePumpingSpeed(turboSpeedLps, turboConductance);
   const ionSeff = ionPumpSpeedLpsTotal; // 이온펌프는 챔버 직결로 가정, 컨덕턴스 손실 미미
+  const safeVolumeLiters = Math.max(volumeLiters, 1e-3);
 
   const stageBoundaries = [];
   const timeSeries = [];
   let cumulativeHour = 0;
-  let ionPumpActivated = false;
-  let activationHour = null;
-  let turboDetachHour = null;
-  // ⭐ 터보의 H2 압축비 한계(turboH2CompressionDerate)는 "현재 압력"에 따라 달라지는데,
-  // 압력 자체가 터보 기여도에 의해 계산되는 값이라 완전한 자기참조입니다. 매 샘플마다
-  // 직전 샘플의 압력을 기준으로 이번 샘플의 배수를 정하는 방식(한 스텝 지연)으로 근사합니다
-  // — 샘플 간격이 촘촘해 실질적으로는 매끄러운 곡선이 나옵니다.
-  let lastPressure = atmosphericPressureTorr;
 
-  // Stage 0: 러핑펌프 단독 (대기압 -> 1e-2 Torr)
+  // Stage 0: 러핑펌프 단독 (대기압 -> 1e-2 Torr), 기존과 동일한 해석식
   const roughingHours = calculateRoughingTime(volumeLiters, roughingSpeedLps);
-  const roughingPoints = sampleStage({
-    name: "러핑펌프 단독 기동",
-    startHour: cumulativeHour,
-    durationHours: roughingHours,
-    temperatureFn: () => 25,
-    activePumpLabel: "러핑펌프",
-    pressureFn: (t, localHour) => {
-      const progress = roughingHours > 0 ? localHour / roughingHours : 1;
-      return atmosphericPressureTorr * (turboStartTorr / atmosphericPressureTorr) ** progress;
-    },
-  });
-  timeSeries.push(...roughingPoints);
-  stageBoundaries.push({ stageName: "러핑펌프 단독 기동", startTime: cumulativeHour, endTime: cumulativeHour + roughingHours });
-  cumulativeHour += roughingHours;
+  for (let i = 0; i <= ROUGHING_SAMPLES; i += 1) {
+    const progress = i / ROUGHING_SAMPLES;
+    timeSeries.push({
+      t: roughingHours * progress,
+      temperature: 25,
+      pressure: atmosphericPressureTorr * (turboStartTorr / atmosphericPressureTorr) ** progress,
+      activePumpSet: "러핑펌프",
+      stageName: "러핑펌프 단독 기동",
+    });
+  }
+  stageBoundaries.push({ stageName: "러핑펌프 단독 기동", startTime: 0, endTime: roughingHours });
+  cumulativeHour = roughingHours;
 
-  // Stage 1: 터보 기동, 배이킹 전까지 상온에서 아웃게싱 지배 하강.
-  // ⭐ 예전엔 이 시간이 "고정 2시간"으로 하드코딩돼 있어, 베이킹을 시작하지도 않았는데 겨우
-  // 2시간 만에 UHV 근처까지 도달하는 것처럼 보이는 비현실적인 결과가 나왔습니다. 실무에서는
-  // 보통 베이킹 전에 하루 정도(기본 24시간) 터보로 미리 배기한 뒤 베이킹을 시작하므로, 이
-  // 시간을 사용자가 직접 조정할 수 있게 했습니다.
-  const turboInitialHours = preBakeTurboHours;
-  const turboInitialPoints = sampleStage({
-    name: "터보펌프 기동 (배이킹 전)",
-    startHour: cumulativeHour,
-    durationHours: turboInitialHours,
-    temperatureFn: () => 25,
-    activePumpLabel: "터보펌프(+러핑 백킹)",
-    pressureFn: (t) => {
-      // 이온펌프는 유지(홀딩) 단계에서만 켜지므로, 이 단계(가열 전 터보 예비 배기)에서는
-      // 항상 꺼져 있습니다. 터보는 H2 압축비 한계로 인해 압력이 낮아질수록 실효 기여가
-      // 줄어듭니다(turboH2CompressionDerate, 직전 샘플 압력 기준).
-      const derateFactor = turboH2CompressionDerate(lastPressure);
-      const q = calculateOutgassingLoad(surfaces, Math.max(t, 0.1), 25, 1) + leakLoadTorrLps;
-      const pressure = q / Math.max(turboSeff * derateFactor, 1e-6);
-      lastPressure = pressure;
-      return pressure;
+  // Stage 1~5: 터보 예비배기 / 가열 / 유지 / 냉각 / 최종 — 하나의 적분 루프로 이어서 계산
+  const holdTemp = baking.holding.temperature;
+  const ambientTemp = baking.cooling.targetTemp;
+  const coolingDuration = baking.cooling.duration;
+  const phases = [
+    {
+      // ⭐ 예전엔 이 시간이 "고정 2시간"이었음 — 사용자 입력(preBakeTurboHours)
+      key: "prebake",
+      name: "터보펌프 기동 (배이킹 전)",
+      duration: preBakeTurboHours,
+      tempAt: () => 25,
     },
-  });
-  timeSeries.push(...turboInitialPoints);
-  stageBoundaries.push({ stageName: "터보펌프 기동 (배이킹 전)", startTime: cumulativeHour, endTime: cumulativeHour + turboInitialHours });
-  cumulativeHour += turboInitialHours;
-
-  // Stage 2~4: 가열 / 유지 / 냉각 (터보펌프가 실시간 배기, 터보 해체 시점 이후는 이온펌프 인계)
-  const stageDefs = [
     {
       key: "heating",
       name: "가열 (터보 실시간 배기)",
@@ -570,164 +607,165 @@ export function simulateFullVacuumProcess(config) {
       key: "holding",
       name: "유지 (터보 실시간 배기)",
       duration: baking.holding.duration,
-      tempAt: () => baking.holding.temperature,
+      tempAt: () => holdTemp,
     },
     {
       key: "cooling",
       name: "냉각",
-      duration: baking.cooling.duration,
-      tempAt: (localHour) => {
-        const ratio = baking.cooling.duration > 0 ? localHour / baking.cooling.duration : 1;
-        return baking.holding.temperature + (baking.cooling.targetTemp - baking.holding.temperature) * ratio;
-      },
+      duration: coolingDuration,
+      tempAt: (localHour) => bakeWallTemperatureDuringCooling(localHour, holdTemp, ambientTemp, coolingDuration),
+    },
+    {
+      key: "final",
+      name: "이온펌프 단독 - 최종 UHV 도달",
+      duration: FINAL_STAGE_HOURS,
+      // 벽 온도는 냉각 단계의 2단 지연을 그대로 이어서 실내 온도로 점근
+      tempAt: (localHour) =>
+        bakeWallTemperatureDuringCooling(coolingDuration + localHour, holdTemp, ambientTemp, coolingDuration),
     },
   ];
 
-  const totalBakeDoseHours = baking.heating.duration + baking.holding.duration; // 잔류 저감 계산용 근사(유지온도 기준)
-  const reductionFactor = bakingReductionFactor(baking.holding.temperature, totalBakeDoseHours);
-
-  let turboDetached = false;
-
-  // ⭐ 수정: 이전에는 "가열이 시작된 시점부터의 경과 시간"으로 시계를 리셋했는데, 그러면
-  // 가열을 "막 시작한"(아직 온도가 거의 안 오른) 시점에 t가 0에 가까워지면서 q1/t^n 항이
-  // 순간적으로 크게 튀어 올라 — 정작 온도가 다 오르기도 전인 가열 "초반"에 가장 나쁜 압력이
-  // 찍히고, 온도가 실제로 최고점에 도달할 무렵에는 이미 그 튄 값이 다시 가라앉아 있어 "온도가
-  // 오를수록 압력이 좋아지는" 것처럼 보이는 비물리적인 결과가 나왔습니다.
-  // 시계를 리셋하지 않고 공정 시작부터의 누적 시간을 그대로 쓰면, 온도에 따른 가속 배수
-  // (temperatureOutgassingMultiplier)만으로도 "가열해서 온도가 오르는 동안은 아웃게싱이
-  // 늘어 압력이 나빠지고, 그 온도로 유지하는 동안 서서히 좋아지는" 실제 베이크아웃 곡선이
-  // 훨씬 더 정확하게 재현됩니다.
-  //
-  // ⭐ bakeDoseRatio(실제로 지금까지 받은 열량 비율)를 매 샘플마다 누적 적분으로 계산합니다.
-  // "가열 단계인가 아닌가" 식의 이분법 대신 이렇게 연속적으로 누적해야, 가열이 막 시작된
-  // 순간(아직 온도가 안 오른 상태, dose≈0)에 낮은 바닥값이 갑자기 적용되는 불연속 버그가
-  // 생기지 않습니다. 한 번 쌓인 열량은 냉각 중에도 사라지지 않고 유지됩니다(실제로 구운 만큼은
-  // 식어도 그대로 남는 것과 동일).
+  // bakeDoseRatio(실제로 받은 열량 ÷ 표준 베이킹 열량)는 가열~냉각 동안 벽 온도로 누적 적분하고,
+  // 최종 단계에서는 그대로 유지합니다(구운 만큼은 식어도 남음). 버블 시계는 가열 시작에 한 번만 잡음.
   const referenceDoseHours = BAKING_REFERENCE_DOSE_HOURS_AT_120C * temperatureOutgassingMultiplier(120);
   let accumulatedDoseHours = 0;
-  let lastAbsoluteHour = null;
-  // 벌크 확산으로 새로 풀려나오는 가스 뭉치의 시계는 가열이 시작되는 이 시점에 딱 한 번만
-  // 잡고, 이후로는 (리셋 없이) 그대로 흘러갑니다 — bulkDiffusionBumpShape() 참고.
-  const bakeStartHour = cumulativeHour;
+  const bakeStartHour = cumulativeHour + Math.max(preBakeTurboHours, 0);
+  const totalBakeDoseHours = baking.heating.duration + baking.holding.duration;
+  const reductionFactor = bakingReductionFactor(holdTemp, totalBakeDoseHours);
 
-  stageDefs.forEach((stageDef) => {
-    const points = sampleStage({
-      name: stageDef.name,
-      startHour: cumulativeHour,
-      durationHours: stageDef.duration,
-      temperatureFn: stageDef.tempAt,
-      activePumpLabel: "터보펌프(+러핑 백킹)", // pressureFn 실행 후 아래에서 해체 시점 기준으로 다시 라벨링
-      pressureFn: (t, localHour) => {
-        const temperature = stageDef.tempAt(localHour);
-        const bulkBumpLoad = calculateBulkDiffusionBumpLoad(surfaces, temperature, t - bakeStartHour);
+  let pressure = turboStartTorr;
+  let ionPumpActivated = false;
+  let activationHour = null;
+  let turboCloseStartHour = null;
+  let turboValveClosedHour = null;
+  let lastIonEffectiveSpeed = 0;
+  let lastGasLoad = 0;
 
-        const dt = lastAbsoluteHour == null ? 0 : Math.max(0, t - lastAbsoluteHour);
-        accumulatedDoseHours += dt * temperatureOutgassingMultiplier(temperature);
-        lastAbsoluteHour = t;
-        const bakeDoseRatio = referenceDoseHours > 0 ? accumulatedDoseHours / referenceDoseHours : 0;
+  const dtNominal = SIMULATION_TIME_STEP_HOURS;
+  const outputEvery = Math.max(1, Math.round(SIMULATION_OUTPUT_INTERVAL_HOURS / dtNominal));
 
-        // ⭐ 실무 확인 반영: 터보+러핑 세트는 정해진 "시각"이 아니라 압력이
-        // TURBO_DETACH_PRESSURE_TORR(2e-8 Torr) 이하로 내려갔을 때 해체합니다. 이 값은
-        // 이온펌프 액티베이션 문턱(2e-6 Torr)보다 100배 낮아서, 해체 시점엔 이온펌프가 이미
-        // 충분히 오래 안정적으로 돌고 있어 두 사건이 겹쳐 지그재그가 생기지 않습니다.
-        // (이전엔 "정해진 시간"에 해체하다 보니, 하필 이온펌프가 막 켜지는 시점과 겹치는
-        // 경우가 있어 압력이 튀는 문제가 있었습니다.)
-        if (!turboDetached && lastPressure <= TURBO_DETACH_PRESSURE_TORR) {
-          turboDetached = true;
-          turboDetachHour = t;
-          // ⭐ 안전장치: 자동 액티베이션 문턱(2e-6 Torr)에 아직 못 미쳐 이온펌프가 켜지지
-          // 않은 상태로 터보를 떼면, 배기속도가 통째로 0이 되어 압력이 대기압을 넘어서는
-          // 비물리적 폭주가 발생했습니다(터보 해체=배기원이 없어짐과 동일 취급된 버그).
-          // 실무에서도 유일한 배기원을 끄기 전엔 반드시 대체 펌프를 켜 두므로, 터보를
-          // 떼는 시점엔 이온펌프가 아직 안 켜져 있었더라도 그 순간 강제로 켭니다.
-          if (!ionPumpActivated) {
-            ionPumpActivated = true;
-            activationHour = t;
-          }
-        }
+  const turboOpenFraction = (t) => {
+    if (turboCloseStartHour == null) {
+      return 1;
+    }
+    const ramp = Math.max(TURBO_VALVE_CLOSE_RAMP_HOURS, 1e-9);
+    return Math.min(1, Math.max(0, 1 - (t - turboCloseStartHour) / ramp));
+  };
 
-        // 터보와 이온펌프는 병렬로 작동합니다. 터보 해제는 터보의 배기 기여만 제거하고,
-        // 이온펌프는 액티베이션 이후 계속 배기합니다.
-        // ⭐ 다만 이온펌프는 "켜자마자 정격 성능"이 아닙니다. 처음 돌리면 펌프 자체에서
-        // 아웃게싱이 나오기 때문에(ionPumpStartupLoad), 배기속도가 수십 배로 늘어나도 압력이
-        // 그만큼 바로 떨어지지 않습니다. 이 항이 없으면 액티베이션 순간 압력이 2오더씩 계단식
-        // 으로 뚝 떨어지는 비물리적 곡선이 나왔습니다.
-        // ⭐ 터보는 H2 압축비 한계 때문에 진공이 좋아질수록(직전 샘플 압력 기준) 실효 기여가
-        // 줄어듭니다 — 그래서 충분히 낮은 압력에서 해체해도 이미 기여가 작아져 있어 압력에
-        // 거의 영향이 없습니다.
-        const turboDerateFactor = turboH2CompressionDerate(lastPressure);
-        const turboContribution = turboDetached ? 0 : turboSeff * turboDerateFactor;
-        const ionContribution = ionPumpActivated ? ionSeff : 0;
-        const activeSeff = turboContribution + ionContribution;
-        const effectiveReduction = turboDetached ? reductionFactor : 1;
-        const ionStartupLoad = ionPumpActivated ? ionPumpStartupLoad(ionSeff, t - activationHour, ionHeatingDurationHours) : 0;
-        const q =
-          calculateOutgassingLoad(surfaces, Math.max(t, 0.1), temperature, effectiveReduction, bakeDoseRatio) +
-          bulkBumpLoad +
-          leakLoadTorrLps +
-          ionStartupLoad;
-        const pressure = q / Math.max(activeSeff, 1e-6);
-        lastPressure = pressure;
+  const pumpLabel = (t) => {
+    const open = turboOpenFraction(t);
+    if (!ionPumpActivated) {
+      return "터보펌프(+러핑 백킹)";
+    }
+    if (open <= 0) {
+      return "이온펌프 단독";
+    }
+    if (open < 1) {
+      return "터보 밸브 닫는 중 (+이온펌프)";
+    }
+    return "터보펌프 + 이온펌프";
+  };
 
-        if (!ionPumpActivated && shouldActivateIonPump(stageDef.key, pressure)) {
-          ionPumpActivated = true;
-          activationHour = t;
-        }
+  phases.forEach((phase) => {
+    const startHour = cumulativeHour;
+    const duration = Math.max(phase.duration, 0);
+    const isBakePhase = phase.key === "heating" || phase.key === "holding" || phase.key === "cooling";
 
-        return pressure;
-      },
+    // ⭐ 냉각이 끝날 때까지 이온펌프가 문턱(2e-6)에 못 미쳐 꺼져 있었다면 최종 단계 시작 시
+    // 켜고, 터보 밸브도 그때부터 닫습니다(최종 단계는 이온펌프 단독이라는 기존 정의 유지).
+    if (phase.key === "final") {
+      if (!ionPumpActivated) {
+        ionPumpActivated = true;
+        activationHour = startHour;
+      }
+      if (turboCloseStartHour == null) {
+        turboCloseStartHour = startHour;
+      }
+    }
+
+    timeSeries.push({
+      t: startHour,
+      temperature: phase.tempAt(0),
+      pressure,
+      activePumpSet: pumpLabel(startHour),
+      stageName: phase.name,
     });
 
-    // 해체 시점이 이 단계 안에서 발생했을 수 있으므로, 계산이 끝난 뒤 시점 기준으로 라벨을 다시 매김
-    points.forEach((point) => {
-      point.activePumpSet = point.t >= (turboDetachHour ?? Infinity) ? "이온펌프 단독" : "터보펌프(+러핑 백킹)";
-    });
+    const stepCount = duration > 0 ? Math.max(1, Math.ceil(duration / dtNominal - 1e-9)) : 0;
+    const dtHours = stepCount > 0 ? duration / stepCount : 0;
+    let previousTemp = phase.tempAt(0);
 
-    timeSeries.push(...points);
-    stageBoundaries.push({ stageName: stageDef.name, startTime: cumulativeHour, endTime: cumulativeHour + stageDef.duration });
-    cumulativeHour += stageDef.duration;
-  });
+    for (let step = 1; step <= stepCount; step += 1) {
+      const localHour = dtHours * step;
+      const t = startHour + localHour;
+      const temperature = phase.tempAt(localHour);
 
-  // ⭐ 안전장치: 냉각이 끝날 때까지도 압력이 TURBO_DETACH_PRESSURE_TORR까지 못 내려가
-  // 터보 해체가 발생하지 않았다면(드문 경우), 최종 단계는 항상 이온펌프 단독으로 가정하므로
-  // 여기서 강제로 해체·액티베이션 처리해 라벨/기록을 일관되게 맞춥니다.
-  if (!turboDetached) {
-    turboDetached = true;
-    turboDetachHour = cumulativeHour;
-  }
-  if (!ionPumpActivated) {
-    ionPumpActivated = true;
-    activationHour = cumulativeHour;
-  }
+      if (isBakePhase) {
+        // 사다리꼴 적분
+        accumulatedDoseHours +=
+          dtHours * 0.5 * (temperatureOutgassingMultiplier(previousTemp) + temperatureOutgassingMultiplier(temperature));
+      }
+      previousTemp = temperature;
+      const bakeDoseRatio = referenceDoseHours > 0 ? accumulatedDoseHours / referenceDoseHours : 0;
 
-  // ⭐ 버그 수정: 이전엔 마지막 단계에서 bakeDoseRatio를 실제 누적 열량과 무관하게 항상 1
-  // (표준 베이킹을 완벽히 다 마쳤다고 가정)로 하드코딩했습니다. 그래서 유지 시간을 2시간만
-  // 주든 96시간을 주든, 최종 도달 압력이 거의 똑같게 나오는 버그가 있었습니다("베이킹을 얼마나
-  // 충실히 했느냐에 따라 10승 도달 여부가 갈려야 한다"는 피드백과 반대되는 결과). 위
-  // 가열/유지/냉각 루프에서 실제로 누적된 값을 그대로 이어서 씁니다.
-  const finalBakeDoseRatio = referenceDoseHours > 0 ? accumulatedDoseHours / referenceDoseHours : 0;
+      // 이벤트 판정은 직전 스텝에서 수렴한 압력 기준(이벤트 트리거일 뿐, 배기속도 계산은 아래
+      // 암시적 풀이에서 새 압력으로 자기일관되게 계산).
+      // 이온펌프: 유지/냉각(이후) 단계에서 2e-6 Torr 이하가 되면 켬. 가열 중엔 버블로 압력이
+      // 오르내려 막 켠 펌프 자체 아웃게싱이 스파이크를 만들 수 있어 켜지 않습니다.
+      if (!ionPumpActivated && phase.key !== "prebake" && phase.key !== "heating" && pressure <= ionPumpActivationTorr) {
+        ionPumpActivated = true;
+        activationHour = t - dtHours;
+      }
+      // 터보: 냉각 단계 이후 + 이온펌프 ON + 2e-8 Torr 이하일 때만 밸브를 램프로 닫음.
+      if (
+        turboCloseStartHour == null &&
+        (phase.key === "cooling" || phase.key === "final") &&
+        ionPumpActivated &&
+        pressure <= TURBO_DETACH_PRESSURE_TORR
+      ) {
+        turboCloseStartHour = t - dtHours;
+      }
 
-  // Stage 5: 이온펌프 단독 최종 안정화 (해체 이후 남은 구간을 좀 더 연장해 최종 도달을 보여줌)
-  // 공정 시작부터의 누적 시간을 그대로 이어서 사용(리셋 없음, 위 가열/유지/냉각과 동일 방식)
-  const finalStageHours = 24;
-  const finalPoints = sampleStage({
-    name: "이온펌프 단독 - 최종 UHV 도달",
-    startHour: cumulativeHour,
-    durationHours: finalStageHours,
-    temperatureFn: () => baking.cooling.targetTemp,
-    activePumpLabel: "이온펌프 단독",
-    pressureFn: (t) => {
-      const q =
-        calculateOutgassingLoad(surfaces, Math.max(t, 0.1), baking.cooling.targetTemp, reductionFactor, finalBakeDoseRatio) +
-        calculateBulkDiffusionBumpLoad(surfaces, baking.cooling.targetTemp, t - bakeStartHour) +
+      const turboFraction = turboOpenFraction(t);
+      if (turboValveClosedHour == null && turboCloseStartHour != null && turboFraction <= 0) {
+        turboValveClosedHour = turboCloseStartHour + TURBO_VALVE_CLOSE_RAMP_HOURS;
+      }
+      const hoursSinceActivation = ionPumpActivated ? t - activationHour : -1;
+      const ionScale = ionPumpActivated ? ionSeff * ionPumpConditioningFactor(hoursSinceActivation) : 0;
+      const speedAt = (p) =>
+        turboSeff * turboH2CompressionDerate(p) * turboFraction + ionScale * ionPumpPressureSpeedFactor(p);
+
+      const ionStartupLoad = ionPumpActivated ? ionPumpStartupLoad(ionSeff, hoursSinceActivation, ionHeatingDurationHours) : 0;
+      const gasLoad =
+        calculateOutgassingLoad(surfaces, Math.max(t, 0.1), temperature, 1, phase.key === "prebake" ? 0 : bakeDoseRatio) +
+        calculateBulkDiffusionBumpLoad(surfaces, temperature, t - bakeStartHour) +
         leakLoadTorrLps +
-        ionPumpStartupLoad(ionSeff, t - (activationHour ?? 0), ionHeatingDurationHours);
-      return q / Math.max(ionSeff, 1e-6);
-    },
+        ionStartupLoad;
+
+      pressure = solveImplicitPressureStep({
+        previousPressure: pressure,
+        gasLoad,
+        volumeLiters: safeVolumeLiters,
+        dtSeconds: dtHours * 3600,
+        speedAt,
+      });
+      lastGasLoad = gasLoad;
+      lastIonEffectiveSpeed = ionScale * ionPumpPressureSpeedFactor(pressure);
+
+      if (step % outputEvery === 0 || step === stepCount) {
+        timeSeries.push({
+          t,
+          temperature,
+          pressure,
+          activePumpSet: pumpLabel(t),
+          stageName: phase.name,
+        });
+      }
+    }
+
+    stageBoundaries.push({ stageName: phase.name, startTime: startHour, endTime: startHour + duration });
+    cumulativeHour = startHour + duration;
   });
-  timeSeries.push(...finalPoints);
-  stageBoundaries.push({ stageName: "이온펌프 단독 - 최종 UHV 도달", startTime: cumulativeHour, endTime: cumulativeHour + finalStageHours });
-  cumulativeHour += finalStageHours;
 
   const finalPressureTorr = timeSeries[timeSeries.length - 1]?.pressure ?? null;
   const totalTimeToUHVHours = cumulativeHour;
@@ -736,9 +774,14 @@ export function simulateFullVacuumProcess(config) {
   return {
     timeSeries,
     stageBoundaries,
-    turboDetachHour,
+    // 터보 밸브를 닫기 시작한 시각(차트의 "터보+러핑 분리 시점" 표시선)
+    turboDetachHour: turboCloseStartHour,
+    turboValveClosedHour,
     ionPumpActivationHour: activationHour,
     finalPressureTorr,
+    // 최종 시점의 가스부하와 이온펌프 실효속도(압력 곡선·컨디셔닝 반영) — 역산용
+    finalGasLoadTorrLps: lastGasLoad,
+    ionEffectiveSpeedFinalLps: lastIonEffectiveSpeed,
     totalTimeToUHVHours,
     targetReachedHour: targetReachedPoint ? targetReachedPoint.t : null,
     reductionFactor,
@@ -749,15 +792,29 @@ export function simulateFullVacuumProcess(config) {
 // 목표압력별 필요 이온펌프 용량 역산 ("최소 충족" / "합리적 추천" 2단계 추천)
 // ---------------------------------------------------------------------------
 //
-// 터보 해체 이후(이온펌프 단독 구간)는 아웃게싱이 바닥값+리크에 수렴해 사실상 정상상태이므로,
-// 이 구간에서는 도달압력 P와 이온펌프 총 용량 S가 P × S ≈ 일정(= 최종 가스부하 Q) 관계를
-// 갖습니다. 그래서 임의의 기준 용량(referenceSpeedLps)으로 딱 한 번 시뮬레이션을 돌려 Q를
-// 구하면, 이후에는 시뮬레이션을 다시 돌리지 않고도 목표압력별 필요 용량을 대수적으로 역산할
-// 수 있습니다.
+// 터보 해체 이후(이온펌프 단독 구간)는 아웃게싱이 바닥값+리크에 수렴해 사실상 정상상태입니다.
+// ⭐ 보정: 예전엔 P × S_정격 = 일정(Q)으로 역산했지만, 이제 이온펌프 실효속도는 정격 ×
+// 압력곡선 f(P) × 컨디셔닝 c(t)이고, 이온펌프 자체 아웃게싱도 정격에 비례합니다. 그래서
+//   Q_final = Q_기타 + a·S,  Q_final = P·S·f(P)·c   (a = 이온펌프 자체 부하 / 정격)
+//   → 목표압력 P*에서 필요한 정격 S = Q_기타 / (P*·f(P*)·c − a)
+// 로 풉니다(최종 시점은 컨디셔닝·자체 부하가 거의 다 정리돼 있어 시뮬레이션 1회로 충분).
 export function estimateRequiredIonPumpSpeed(configWithoutIonSpeed, referenceSpeedLps, targetPressureTorr) {
   const probe = simulateFullVacuumProcess({ ...configWithoutIonSpeed, ionPumpSpeedLpsTotal: referenceSpeedLps });
-  const qFinalEffective = probe.finalPressureTorr * referenceSpeedLps;
-  const requiredSpeedLps = targetPressureTorr > 0 ? qFinalEffective / targetPressureTorr : 0;
+  const finalHour = probe.timeSeries[probe.timeSeries.length - 1]?.t ?? 0;
+  const hoursSinceActivation = finalHour - (probe.ionPumpActivationHour ?? finalHour);
+  const ionStartupPerLps =
+    referenceSpeedLps > 0
+      ? ionPumpStartupLoad(
+          referenceSpeedLps,
+          hoursSinceActivation,
+          configWithoutIonSpeed.ionHeatingDurationHours ?? DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
+        ) / referenceSpeedLps
+      : 0;
+  const qFinalEffective = probe.finalGasLoadTorrLps;
+  const qOther = Math.max(0, qFinalEffective - ionStartupPerLps * referenceSpeedLps);
+  const conditioning = ionPumpConditioningFactor(hoursSinceActivation);
+  const perLpsCapacity = targetPressureTorr * ionPumpPressureSpeedFactor(targetPressureTorr) * conditioning - ionStartupPerLps;
+  const requiredSpeedLps = targetPressureTorr > 0 && perLpsCapacity > 0 ? qOther / perLpsCapacity : Infinity;
   return { requiredSpeedLps, qFinalEffective, probeFinalPressureTorr: probe.finalPressureTorr };
 }
 

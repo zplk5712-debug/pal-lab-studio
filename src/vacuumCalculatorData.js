@@ -54,6 +54,9 @@ export const TURBO_H2_COMPRESSION_REFERENCE_TORR = 1e-6;
 // 내려갔을 때 해체합니다. 이온펌프 액티베이션 문턱(2e-6 Torr)보다 100배 더 낮은 압력이라,
 // 그 시점엔 이온펌프가 이미 충분히 오래 안정적으로 돌고 있어 두 사건(액티베이션/해체)이 겹쳐
 // 지그재그가 생기는 일이 없습니다.
+// ⭐ 압력만으로 판단하면 120°C 유지 중에도 해체가 일어나는 문제가 있어, 실제 작업 순서대로
+// "냉각 단계 이후 + 이온펌프 ON + 이 압력 이하" 세 조건을 모두 만족할 때 밸브를 닫습니다
+// (TURBO_VALVE_CLOSE_RAMP_HOURS 동안 램프). 이온펌프를 강제로 켜는 일은 없습니다.
 export const TURBO_DETACH_PRESSURE_TORR = 2e-8;
 
 // 러핑펌프 (드라이펌프, 오일 오염 없음). 특정 제조사 모델명이 아니라 용량으로만 구분합니다.
@@ -200,8 +203,48 @@ export const OUTGASSING_TEMP_DOUBLING_C = 20;
 export const OUTGASSING_BULK_BUMP_PEAK_HOURS = 24; // 정점까지 걸리는 시간(가열 시작 기준)
 export const OUTGASSING_BULK_BUMP_SCALE = 8; // q1 대비 정점에서의 배수(가속 배수 1 초과분에 곱함)
 // ⭐ 정점 이후 감쇠 시정수. 정점(24h)과 같은 시정수를 재사용하면 48시간 유지해도 거의 안
-// 줄어드는 문제가 있어, 훨씬 짧게 잡아 정점을 찍은 뒤에는 비교적 빠르게 빠지도록 했습니다.
-export const OUTGASSING_BULK_BUMP_FALL_TAU_HOURS = 2;
+// 줄어드는 문제가 있어 짧게 잡았는데, 2h는 반대로 너무 짧아 120°C 유지 중(정점 후 수 시간)에
+// 버블이 사실상 0이 되면서 압력이 몇 자릿수 급락했습니다. 벌크 확산(H2O·H2)은 수~십 시간
+// 규모로 빠지므로 10h로 둡니다 — 유지 48h 끝에는 정점의 약 4%가 남아 냉각 초반까지 서서히
+// 개선되는 곡선이 됩니다.
+export const OUTGASSING_BULK_BUMP_FALL_TAU_HOURS = 10;
+
+// ---------------------------------------------------------------------------
+// 전 공정 시뮬레이션 적분/전환 설정 (simulateFullVacuumProcess)
+// ---------------------------------------------------------------------------
+// 압력은 V·dP/dt = Q − S(P)·P 를 암시적 오일러로 적분합니다(매 스텝 S(P)를 새 압력으로 자기
+// 일관되게 풂 — "직전 압력 기준 배수" 한 스텝 지연에서 생기던 지그재그 제거).
+export const SIMULATION_TIME_STEP_HOURS = 0.02;
+// 화면/결과용 기록 간격(적분은 위 스텝으로 하고, 이 간격마다 + 단계 경계·이벤트 시점에 기록).
+export const SIMULATION_OUTPUT_INTERVAL_HOURS = 0.1;
+
+// 터보 게이트밸브를 닫는 데 걸리는 시간(배기 기여가 이 시간 동안 선형으로 0까지 줄어듦).
+// 밸브를 한 번에 "툭" 끊는 계단 대신 실제 조작처럼 짧은 램프로 넘깁니다.
+export const TURBO_VALVE_CLOSE_RAMP_HOURS = 0.25;
+
+// 베이크 냉각: 히터를 끄면 재킷(히팅테이프·단열재)이 먼저 식고, 챔버 벽은 그 재킷을 따라
+// 한 박자 늦게 식습니다(2단 1차 지연). 시정수는 사용자가 입력한 냉각 시간에 비례:
+// 재킷 τ = 냉각시간/4, 벽 τ = 냉각시간/8. 아웃게싱은 "벽 온도"를 따릅니다.
+export const BAKE_COOLING_JACKET_TAU_FRACTION = 1 / 4;
+export const BAKE_COOLING_WALL_TAU_FRACTION = 1 / 8;
+
+// 이온펌프 배기속도의 압력 의존성(정격 대비 비율, N2 기준 일반적인 다이오드형 카탈로그
+// 곡선 모양의 근사). 1e-6~1e-5 Torr 부근에서 정격, UHV로 갈수록 줄어듭니다.
+// [압력(Torr), 정격 대비 비율] — 사이 값은 log(P) 기준 선형 보간, 범위 밖은 양 끝값 유지.
+export const ION_PUMP_SPEED_VS_PRESSURE = [
+  [1e-11, 0.45],
+  [1e-10, 0.55],
+  [1e-9, 0.65],
+  [1e-8, 0.8],
+  [1e-7, 0.95],
+  [1e-6, 1.0],
+  [1e-5, 1.0],
+  [1e-4, 0.85],
+];
+
+// 이온펌프 컨디셔닝: 막 켠 펌프는 음극 표면이 아직 덜 활성화돼 정격의 일부만 냅니다.
+// 배기속도 배수 = 1 − (1 − initialFraction)·exp(−가동시간/tauHours)  (0.5 → 1, τ 6h)
+export const ION_PUMP_CONDITIONING = { initialFraction: 0.5, tauHours: 6 };
 
 // 배이킹 완료 후 잔류 아웃게싱 감소 배수 (120°C/48h 기준 대략치, 경험적 근사).
 export const BAKING_REFERENCE_DOSE_HOURS_AT_120C = 48;
