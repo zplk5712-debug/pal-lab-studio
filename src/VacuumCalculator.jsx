@@ -6,7 +6,6 @@ import {
   DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
   DEFAULT_ION_PUMP_ON_EVENT,
   DEFAULT_ION_PUMP_PORT_SIZE_KEY,
-  DEFAULT_OBSERVATION_HOURS,
   DEFAULT_OUTGASSING_MATERIAL_KEY,
   ION_PUMPS,
   MAX_MODEL_FILE_SIZE_BYTES,
@@ -22,27 +21,22 @@ import {
   SWITCH_MODE_OPTIONS,
   TURBO_PUMPS,
   VACUUM_MESH_QUALITY_TIERS,
-  VACUUM_PROCESS_DEFAULTS,
 } from "./vacuumCalculatorData";
 import {
   applyOverspecMargin,
   bboxMaxDimensionMm,
-  calculateIonPumpLayout,
   calculateLeakLoad,
   combineIonAndNegSpeed,
   computeAssemblyMeshMetrics,
   distributeIonPumpPositions,
-  estimateRequiredIonPumpSpeed,
   ION_PUMP_DEFAULT_SPACING_M,
   ionPumpEffectiveSpeed,
   mm2ToCm2,
   mm3ToLiters,
-  pickUniformIonPumpCombo,
   simulateVacuumProcessRange,
   tubeConductance,
 } from "./vacuumCalculatorUtils";
 
-const ION_PUMP_PROBE_REFERENCE_SPEED_LPS = 10;
 import { parseStepPartsForViewer } from "./loadAssemblyGeometry";
 import VacuumModelViewer from "./VacuumModelViewer";
 import VacuumFullProcessSimulation from "./VacuumFullProcessSimulation";
@@ -150,10 +144,6 @@ export default function VacuumCalculator({ onBack }) {
 
   const [outgassingMaterialKey, setOutgassingMaterialKey] = useState(DEFAULT_OUTGASSING_MATERIAL_KEY);
 
-  const [targetPressureTorrInput, setTargetPressureTorrInput] = useState(
-    VACUUM_PROCESS_DEFAULTS.targetPressureTorr,
-  );
-
   // ⭐ 기본값 수정: 예전 기본값(내경 10mm, 길이 50mm)은 컨덕턴스가 2.4 L/s로 지나치게
   // 좁아서, 터보펌프를 500 L/s를 쓰든 1500 L/s를 쓰든 이 좁은 관에 막혀 실효 배기속도가
   // 거의 똑같아지는 문제가 있었습니다(펌프 용량을 바꿔도 가열/유지/냉각 곡선에 차이가
@@ -184,10 +174,9 @@ export default function VacuumCalculator({ onBack }) {
     holding: { ...DEFAULT_BAKING_CONFIG.holding },
     cooling: { ...DEFAULT_BAKING_CONFIG.cooling },
   });
-  // 터보→이온펌프 전환 시점(전부 사용자 입력)과 냉각 후 상온 관찰 시간
+  // 터보→이온펌프 전환 시점(전부 사용자 입력)
   const [ionOnEvent, setIonOnEvent] = useState({ ...DEFAULT_ION_PUMP_ON_EVENT });
   const [turboCloseEvent, setTurboCloseEvent] = useState({ ...DEFAULT_TURBO_CLOSE_EVENT });
-  const [observationHours, setObservationHours] = useState(DEFAULT_OBSERVATION_HOURS);
 
   const [simulationResult, setSimulationResult] = useState(null);
   const [simulationError, setSimulationError] = useState("");
@@ -331,7 +320,6 @@ export default function VacuumCalculator({ onBack }) {
   }
 
   // 입력칸을 편집하는 동안("") 계산이 깨지지 않도록 안전한 값으로 변환해서 사용
-  const targetPressureTorr = numOrFallback(targetPressureTorrInput, VACUUM_PROCESS_DEFAULTS.targetPressureTorr);
   const safeTurboPipeDiameterCm = numOrFallback(turboPipeDiameterCm, 100);
   const safeTurboPipeLengthCm = numOrFallback(turboPipeLengthCm, 100);
   const safeIonPumpSpacingM = numOrFallback(ionPumpSpacingM, ION_PUMP_DEFAULT_SPACING_M);
@@ -400,7 +388,7 @@ export default function VacuumCalculator({ onBack }) {
     setSimulationResult(null);
   }
 
-  // 이온펌프 용량(ionPumpSpeedLpsTotal)과 목표압력을 뺀 나머지 시뮬레이션 조건을 한 곳에서
+  // 이온펌프 용량(ionPumpSpeedLpsTotal)을 뺀 나머지 시뮬레이션 조건을 한 곳에서
   // 만듭니다 — 실제 시뮬레이션 실행과 "최소/합리적 추천" 역산 계산이 이 조건을 공유합니다.
   function buildBaseSimulationConfig() {
     // STEP 파일이 없을 때는 기본값 사용: 기본 체적 10L, 기본 표면적 1000 cm²
@@ -446,8 +434,6 @@ export default function VacuumCalculator({ onBack }) {
       turboCount: safeTurboQuantity,
       ionPumpOnEvent: sanitizeSwitchEvent(ionOnEvent, DEFAULT_ION_PUMP_ON_EVENT),
       turboCloseEvent: sanitizeSwitchEvent(turboCloseEvent, DEFAULT_TURBO_CLOSE_EVENT),
-      observationHours: Math.max(0, numOrFallback(observationHours, DEFAULT_OBSERVATION_HOURS)),
-      targetPressureTorr,
       pipeDiameterCm: safeTurboPipeDiameterCm / 10, // mm → cm 변환
       pipeLengthCm: safeTurboPipeLengthCm / 10, // mm → cm 변환
       baking: sanitizedBaking,
@@ -465,7 +451,7 @@ export default function VacuumCalculator({ onBack }) {
     try {
       // 기준값 + 불확실 상수 범위(낙관/비관 코너 + 상수별 민감도)를 함께 계산
       const result = simulateVacuumProcessRange(
-        { ...baseConfig, ionPumpSpeedLpsTotal: Math.max(ionPumpTotalSpeed, 0.001), targetPressureTorr },
+        { ...baseConfig, ionPumpSpeedLpsTotal: Math.max(ionPumpTotalSpeed, 0.001) },
         { sensitivity: true },
       );
       setSimulationResult(result);
@@ -474,7 +460,6 @@ export default function VacuumCalculator({ onBack }) {
     }
   }
 
-  // "최소 충족"(목표 압력 기준)과 "합리적 추천"(이상적 목표에 근접, 과잉 투자 방지) 두 가지를
   // ⭐ UI는 mm 단위지만 tubeConductance는 cm을 기대하므로 변환
   const turboConductanceLps = tubeConductance(safeTurboPipeDiameterCm / 10, safeTurboPipeLengthCm / 10);
   const hasModel = parseStatus === "ready" && modelInfo;
@@ -562,15 +547,7 @@ export default function VacuumCalculator({ onBack }) {
           </section>
 
           <section className="card load-card">
-            <h2>Step 2 · 목표 압력</h2>
-            <div className="field">
-              <span>최소 충족 목표 압력 (Torr — 이 이하면 충족)</span>
-              <VacuumPressureInput
-                value={targetPressureTorrInput}
-                onChange={setTargetPressureTorrInput}
-                defaultExponent={-9}
-              />
-            </div>
+            <h2>Step 2 · 리크(씰) 조건</h2>
 
             <div className="load-shape-fields">
               <div className="field">
@@ -831,20 +808,6 @@ export default function VacuumCalculator({ onBack }) {
                 setSimulationResult(null);
               }}
             />
-            <div className="load-shape-fields">
-              <div className="field">
-                <span>냉각 후 상온 관찰 시간 (h) — 도달 여부·최종압 판정 구간</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={observationHours}
-                  onChange={(event) => {
-                    setObservationHours(event.target.value === "" ? "" : Number(event.target.value));
-                    setSimulationResult(null);
-                  }}
-                />
-              </div>
-            </div>
 
           </section>
         </div>
@@ -892,11 +855,7 @@ export default function VacuumCalculator({ onBack }) {
 
                 <VacuumRangeSummary result={simulationResult} />
 
-                <VacuumFullProcessSimulation
-                  simulation={simulationResult.nominal}
-                  band={simulationResult.band}
-                  targetPressureTorr={simulationResult.nominal.targetPressureTorr}
-                />
+                <VacuumFullProcessSimulation simulation={simulationResult.nominal} band={simulationResult.band} />
               </>
             ) : null}
           </section>
@@ -904,7 +863,7 @@ export default function VacuumCalculator({ onBack }) {
           <section className="card load-card">
             <h2>Step 6 · 설계 비교표 (유지시간 × 이온펌프 규격 × 터보 대수)</h2>
             <VacuumDesignSweep
-              buildBaseConfig={() => ({ ...buildBaseSimulationConfig(), targetPressureTorr })}
+              buildBaseConfig={buildBaseSimulationConfig}
               ionTotalSpeedFor={(unitSpeedLps, count, portSizeKey) => {
                 const port = CF_PORT_SIZES.find((p) => p.key === portSizeKey) ?? CF_PORT_SIZES[0];
                 return combineIonAndNegSpeed(count * ionPumpEffectiveSpeed(unitSpeedLps, port.insideDiameterMm), includeNeg);

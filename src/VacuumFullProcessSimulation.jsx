@@ -37,7 +37,7 @@ function formatHours(value) {
 }
 
 // band: [{t, min, max}] — 불확실 상수 범위(여러 파라미터 세트)의 시점별 최소~최대 압력(선택)
-function VacuumFullProcessSimulation({ simulation, targetPressureTorr, band = null }) {
+function VacuumFullProcessSimulation({ simulation, band = null }) {
   const [sliderIndex, setSliderIndex] = useState(0);
 
   const { timeSeries, stageBoundaries, turboDetachHour, ionPumpActivationHour } = simulation;
@@ -102,7 +102,6 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr, band = nu
       ].join(" ")
     : null;
 
-  const targetY = yScale(safeLog10(targetPressureTorr));
   const selectedPoint = timeSeries[sliderIndex] ?? timeSeries[0];
   const markerX = xScale(selectedPoint.t);
   const markerY = yScale(safeLog10(selectedPoint.pressure));
@@ -137,10 +136,27 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr, band = nu
           />
         ))}
 
-        <line x1={MARGIN.left} y1={targetY} x2={CHART_WIDTH - MARGIN.right} y2={targetY} stroke="#f97316" strokeDasharray="6 4" strokeWidth="1" />
-        <text x={CHART_WIDTH - MARGIN.right} y={targetY - 6} textAnchor="end" className="vacuum-sim__label">
-          목표 {formatTorr(targetPressureTorr)} Torr
-        </text>
+        {/* 결과 시점: 베이크아웃(냉각 포함) 종료 / +24h / +48h */}
+        {(simulation.checkpoints ?? []).map((checkpoint) => (
+          <g key={checkpoint.offsetHours}>
+            <circle
+              cx={xScale(checkpoint.t)}
+              cy={yScale(safeLog10(checkpoint.pressureTorr))}
+              r="4"
+              fill="#facc15"
+              stroke="#0f172a"
+              strokeWidth="1"
+            />
+            <text
+              x={xScale(checkpoint.t)}
+              y={yScale(safeLog10(checkpoint.pressureTorr)) - 8}
+              textAnchor="middle"
+              className="vacuum-sim__label"
+            >
+              {checkpoint.offsetHours === 0 ? "종료" : `+${checkpoint.offsetHours}h`} {formatTorr(checkpoint.pressureTorr)}
+            </text>
+          </g>
+        ))}
 
         {turboDetachHour != null ? (
           <line x1={xScale(turboDetachHour)} y1={MARGIN.top} x2={xScale(turboDetachHour)} y2={CHART_HEIGHT - MARGIN.bottom} stroke="#f87171" strokeDasharray="4 3" />
@@ -245,5 +261,5 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr, band = nu
 // 이 그래프(수백 개 포인트)를 다시 그릴 필요가 없습니다.
 export default memo(
   VacuumFullProcessSimulation,
-  (prev, next) => prev.simulation === next.simulation && prev.targetPressureTorr === next.targetPressureTorr,
+  (prev, next) => prev.simulation === next.simulation && prev.band === next.band,
 );

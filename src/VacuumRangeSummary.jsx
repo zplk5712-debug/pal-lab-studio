@@ -1,4 +1,5 @@
-// 시뮬레이션 결과 요약: 목표 도달 여부·도달 시간·부족 배수(불확실 상수 범위 포함), 전환 경고,
+// 시뮬레이션 결과 요약: 목표 압력 기준 없이 압력 값만 보여줍니다.
+// 베이크아웃 전체(냉각 포함) 종료 시점 / 그 후 24h / 48h 압력(불확실 상수 범위 포함), 전환 경고,
 // 상수별 민감도(현장 로그 피팅 우선순위)와 현재 모델 파라미터 표.
 import { VACUUM_MODEL_PARAMETERS } from "./vacuumCalculatorData";
 
@@ -8,6 +9,10 @@ function exp2(value) {
 
 function hours(value) {
   return Number.isFinite(value) ? `${value.toFixed(1)}h` : "-";
+}
+
+function checkpointLabel(offsetHours) {
+  return offsetHours === 0 ? "베이크아웃 종료 시점" : `종료 후 ${offsetHours}h`;
 }
 
 function formatParamValue(value) {
@@ -22,63 +27,32 @@ function formatParamValue(value) {
 
 export default function VacuumRangeSummary({ result }) {
   const { nominal, envelope, sensitivity } = result;
-  const target = nominal.targetPressureTorr;
   const errors = nominal.warnings.filter((w) => w.level === "error");
   const warns = nominal.warnings.filter((w) => w.level !== "error");
-
-  let verdict;
-  if (envelope.reachedAll) {
-    verdict = (
-      <>
-        <strong style={{ color: "#16a34a" }}>도달</strong> — 베이크 시작 후 {hours(nominal.targetReachedHoursFromBakeStart)}
-        {envelope.reachHoursFromBakeStartMin !== envelope.reachHoursFromBakeStartMax
-          ? ` (범위 ${hours(envelope.reachHoursFromBakeStartMin)} ~ ${hours(envelope.reachHoursFromBakeStartMax)})`
-          : ""}
-      </>
-    );
-  } else if (envelope.reachedAny) {
-    verdict = (
-      <>
-        <strong style={{ color: "#ca8a04" }}>불확실</strong> — 상수 범위 일부에서만 도달
-        {nominal.targetReached ? ` (기준값: 베이크 시작 후 ${hours(nominal.targetReachedHoursFromBakeStart)})` : " (기준값: 미달)"}, 최악
-        목표의 ×{envelope.shortfallFactorMax.toFixed(2)}
-      </>
-    );
-  } else {
-    verdict = (
-      <>
-        <strong style={{ color: "#dc2626" }}>미달</strong> — 최종압이 목표의 ×{nominal.shortfallFactor?.toFixed(2)}
-        {envelope.finalPressureMin !== envelope.finalPressureMax ? ` (범위 ×${(envelope.finalPressureMin / target).toFixed(2)} ~ ×${envelope.shortfallFactorMax.toFixed(2)})` : ""}
-      </>
-    );
-  }
 
   return (
     <div>
       <div className="load-preview-grid">
-        <div className="load-preview-metric">
-          <span>목표 {exp2(target)} Torr</span>
-          <strong>{verdict}</strong>
-        </div>
-        <div className="load-preview-metric">
-          <span>최종 압력 (관찰 구간 끝)</span>
-          <strong>
-            {exp2(nominal.finalPressureTorr)} Torr
-            {envelope.finalPressureMin !== envelope.finalPressureMax
-              ? ` (범위 ${exp2(envelope.finalPressureMin)} ~ ${exp2(envelope.finalPressureMax)})`
-              : ""}
-          </strong>
-        </div>
+        {nominal.checkpoints.map((checkpoint, i) => {
+          const range = envelope.checkpoints[i];
+          return (
+            <div className="load-preview-metric" key={checkpoint.offsetHours}>
+              <span>
+                {checkpointLabel(checkpoint.offsetHours)} ({hours(checkpoint.t)}, 벽 {checkpoint.temperatureC.toFixed(1)}°C)
+              </span>
+              <strong>
+                {exp2(checkpoint.pressureTorr)} Torr
+                {range.min !== range.max ? ` (범위 ${exp2(range.min)} ~ ${exp2(range.max)})` : ""}
+              </strong>
+            </div>
+          );
+        })}
         <div className="load-preview-metric">
           <span>이온펌프 ON / 터보 밸브 닫기 (기준값)</span>
           <strong>
             {nominal.ionPumpActivationHour != null ? `${nominal.ionPumpActivationHour.toFixed(1)}h` : "안 켜짐"} /{" "}
             {nominal.turboDetachHour != null ? `${nominal.turboDetachHour.toFixed(1)}h` : "안 닫힘"}
           </strong>
-        </div>
-        <div className="load-preview-metric">
-          <span>전체 공정 시간 (관찰 포함)</span>
-          <strong>{hours(nominal.totalTimeToUHVHours)}</strong>
         </div>
       </div>
 
@@ -101,7 +75,7 @@ export default function VacuumRangeSummary({ result }) {
         <summary>불확실 상수 민감도 · 모델 파라미터 (현장 로그 피팅 대상, {envelope.runCount}회 계산)</summary>
         <p className="graph-text">
           근거가 약한 상수는 vacuumCalculatorData.js의 VACUUM_MODEL_PARAMETERS 한곳에 하한/기본/상한으로 있습니다. 아래는 하나씩
-          하한·상한으로 바꿨을 때 결과이며, 최종압 영향이 큰 순서가 피팅 우선순위입니다.
+          하한·상한으로 바꿨을 때 세 시점의 압력이며, 영향이 큰 순서가 피팅 우선순위입니다.
         </p>
         <div className="compare-table-wrap">
           <table className="compare-table">
@@ -109,8 +83,9 @@ export default function VacuumRangeSummary({ result }) {
               <tr>
                 <th>상수</th>
                 <th>하한 / 기본 / 상한</th>
-                <th>최종압 (하한 → 상한)</th>
-                <th>도달 시간 (하한 → 상한)</th>
+                {nominal.checkpoints.map((checkpoint) => (
+                  <th key={checkpoint.offsetHours}>{checkpointLabel(checkpoint.offsetHours)} (하한 → 상한)</th>
+                ))}
                 <th>근거</th>
               </tr>
             </thead>
@@ -121,12 +96,11 @@ export default function VacuumRangeSummary({ result }) {
                   <td>
                     {row.values.map(formatParamValue).join(" / ")} {row.unit}
                   </td>
-                  <td>
-                    {exp2(row.low.finalPressureTorr)} → {exp2(row.high.finalPressureTorr)} (×{row.finalPressureSpread.toFixed(2)})
-                  </td>
-                  <td>
-                    {row.low.targetReached ? hours(row.low.reachHours) : "미달"} → {row.high.targetReached ? hours(row.high.reachHours) : "미달"}
-                  </td>
+                  {row.low.map((lowValue, i) => (
+                    <td key={i}>
+                      {exp2(lowValue)} → {exp2(row.high[i])}
+                    </td>
+                  ))}
                   <td>{row.basis}</td>
                 </tr>
               ))}
@@ -138,7 +112,7 @@ export default function VacuumRangeSummary({ result }) {
                     <td>
                       {formatParamValue(spec.nominal)} {spec.unit} (고정)
                     </td>
-                    <td colSpan={2}>범위 미설정</td>
+                    <td colSpan={nominal.checkpoints.length}>범위 미설정</td>
                     <td>{spec.basis}</td>
                   </tr>
                 ))}

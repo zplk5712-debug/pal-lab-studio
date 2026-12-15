@@ -212,7 +212,6 @@ async function main() {
       holding: { temperature: 120, duration: 48 },
       cooling: { targetTemp: 24, duration: 24 },
     },
-    targetPressureTorr: 2e-9,
     leakLoadTorrLps,
     preBakeTurboHours: 1,
   };
@@ -230,10 +229,8 @@ async function main() {
   console.log(`\n이온펌프 활성화: ${result2.ionPumpActivationHour?.toFixed(2)}h`);
   console.log(`터보 밸브 닫기: ${result2.turboDetachHour?.toFixed(2)}h (전환 조건은 기본값: 이온 2e-6@유지시작, 터보 냉각시작+8h)`);
   console.log(`최종 압력: ${result2.finalPressureTorr.toExponential(2)} Torr`);
-  console.log(
-    result2.targetReached
-      ? `목표 ${cfg.targetPressureTorr.toExponential(1)} 도달: 베이크 시작 후 ${result2.targetReachedHoursFromBakeStart.toFixed(1)}h`
-      : `목표 ${cfg.targetPressureTorr.toExponential(1)} 미달: ×${result2.shortfallFactor.toFixed(2)}`,
+  result2.checkpoints.forEach((c) =>
+    console.log(`  ${c.offsetHours === 0 ? "베이크아웃 종료" : "종료 후 " + c.offsetHours + "h"} (${c.t.toFixed(1)}h): ${c.pressureTorr.toExponential(2)} Torr`),
   );
   result2.warnings.forEach((w) => console.log(`  [${w.level}] ${w.message}`));
 

@@ -21,11 +21,8 @@ export const PUMP_OVERSPEC_FACTOR = 1.2;
 
 // 가속기연구소 초고진공 작업 기준값. 가속기 진공 실무에서는 압력을 항상 Torr로 말하므로
 // (예: "10^-9 Torr"), mTorr는 쓰지 않고 전부 Torr 단위로 통일합니다.
-// ⭐ 과거 이 값이 "targetPressureMTorr: 1e-9"(mTorr)로 잘못 정의되어 있어, 실제로는
-// 1e-9 mTorr = 1e-12 Torr(XHV급으로 지나치게 가혹한 목표)가 기본값으로 쓰이는 단위 버그가
-// 있었습니다. 그 결과 이온펌프 추천이 수십 대 단위로 튀는 등 비현실적인 결과가 나왔습니다.
+// ⭐ 목표 압력 기준(도달/미달 판정)은 두지 않습니다 — 결과는 기준 없이 압력 값만 보여줍니다.
 export const VACUUM_PROCESS_DEFAULTS = {
-  targetPressureTorr: 2e-9, // 최소 충족 목표 (2.0 × 10⁻⁹ Torr)
   turboStartTorr: 1e-2, // 러핑펌프 단독 배기로 이 압력 이하 도달 시 터보 기동
   atmosphericPressureTorr: 760,
   // 베이킹 시작 전 상온에서 터보로 미리 배기하는 시간. 실무 확인: 1~24시간 사이에서 그때그때
@@ -63,8 +60,10 @@ export const SWITCH_MODE_OPTIONS = [
 ];
 export const DEFAULT_ION_PUMP_ON_EVENT = { mode: "pressure", anchor: "holdingStart", offsetHours: 0, pressureTorr: 2e-6 };
 export const DEFAULT_TURBO_CLOSE_EVENT = { mode: "time", anchor: "coolingStart", offsetHours: 8, pressureTorr: 2e-8 };
-// 베이크 냉각 이후 상온에서 지켜보는 구간(h). 도달 여부·최종압은 이 구간 끝 기준.
-export const DEFAULT_OBSERVATION_HOURS = 24;
+// 결과로 보여주는 시점: 베이크아웃 전체(냉각 포함)가 끝난 시점으로부터 0h / 24h / 48h 뒤 압력.
+export const POST_BAKE_CHECKPOINT_HOURS = [0, 24, 48];
+// 베이크 냉각 이후 상온에서 계산을 이어가는 구간(h). 마지막 결과 시점(48h)보다 짧으면 그만큼 늘립니다.
+export const DEFAULT_OBSERVATION_HOURS = 48;
 
 // 러핑펌프 (드라이펌프, 오일 오염 없음). 특정 제조사 모델명이 아니라 용량으로만 구분합니다.
 // 자동 추천값을 기본으로 제시하되 사용자가 직접 선택 가능.

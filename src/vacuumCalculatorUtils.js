@@ -6,6 +6,7 @@ import {
   DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
   DEFAULT_ION_PUMP_ON_EVENT,
   DEFAULT_OBSERVATION_HOURS,
+  POST_BAKE_CHECKPOINT_HOURS,
   DEFAULT_TURBO_CLOSE_EVENT,
   ION_PUMPS,
   ION_PUMP_COOLDOWN_TAU_HOURS,
@@ -307,57 +308,6 @@ function pickSmallestSufficientModel(candidates, designSpeed, speedKey) {
   return sufficient ?? sorted[sorted.length - 1] ?? null;
 }
 
-// ⭐ 이온펌프 최적 선택: 용량 우선 증가, 300L/s 이후 개수 증가
-// designSpeed: 필요 배기속도 (L/s, 오버스펙 반영)
-// scopeLengthM: 빔라인 길이(m) — 길수록 용량 큰 펌프 고려
-// totalVolumeL: 총 체적(L) — 크수록 용량 큰 펌프 고려
-function pickOptimalIonPumpModel(designSpeed, scopeLengthM = 0, totalVolumeL = 0) {
-  // 300 L/s 이하: 용량을 최대한 올려서 추천 (1개)
-  const underThreshold = ION_PUMPS.filter((p) => p.speedLps <= 300);
-  const overThreshold = ION_PUMPS.filter((p) => p.speedLps > 300);
-
-  if (designSpeed <= 300) {
-    // 300 L/s 이하 용량 중에서 필요 배기속도를 만족하는 최소 모델 선택
-    const sorted = [...underThreshold].sort((a, b) => a.speedLps - b.speedLps);
-    const sufficient = sorted.find((item) => item.speedLps >= designSpeed);
-    if (sufficient) {
-      return { model: sufficient, pumpCount: 1 };
-    }
-    // 마지막 모델도 부족하면, 그 모델로 개수 결정 (최대 5대 제한)
-    const lastModel = sorted[sorted.length - 1];
-    const count = Math.min(5, Math.ceil(designSpeed / (lastModel?.speedLps || 1)));
-    return { model: lastModel, pumpCount: count };
-  }
-
-  // 300 L/s 초과: 전략 선택
-  // - 빔라인이 길거나 체적이 크면: 400/500 L/s 펌프 사용
-  // - 그 외: 300 L/s의 개수로 대응
-  const isLargeScope = scopeLengthM >= 6 || totalVolumeL >= 100;
-
-  if (isLargeScope && overThreshold.length > 0) {
-    // 400/500 L/s 펌프 사용 고려
-    const sorted = [...overThreshold].sort((a, b) => a.speedLps - b.speedLps);
-    const sufficient = sorted.find((item) => item.speedLps >= designSpeed);
-    if (sufficient) {
-      return { model: sufficient, pumpCount: 1 };
-    }
-    // 최대 모델도 부족하면, 최대 모델 여러 개
-    const maxModel = sorted[sorted.length - 1];
-    const count = Math.ceil(designSpeed / (maxModel?.speedLps || 1));
-    return { model: maxModel, pumpCount: count };
-  }
-
-  // 기본: 300 L/s의 개수 증가
-  const model300 = ION_PUMPS.find((p) => p.speedLps === 300);
-  if (model300) {
-    const count = Math.ceil(designSpeed / 300);
-    return { model: model300, pumpCount: count };
-  }
-
-  // Fallback
-  return { model: ION_PUMPS[ION_PUMPS.length - 1], pumpCount: 1 };
-}
-
 export function recommendRoughingPump(requiredSpeedLps) {
   const designSpeedLpm = applyOverspecMargin(requiredSpeedLps) * 60;
   const pick = pickSmallestSufficientModel(ROUGHING_PUMPS, designSpeedLpm, "speedLpm");
@@ -393,96 +343,12 @@ export function calculateRoughingTime(volumeLiters, roughingSpeedLps) {
 }
 
 // ---------------------------------------------------------------------------
-// F. 이온펌프 사이징 + 설치 간격 (챔버 단독 / 빔라인 연장 스코프)
+// F. 이온펌프 설치 간격
 // ---------------------------------------------------------------------------
 
 // 이온펌프 1대의 기본 영향권(효과 범위): 설치 지점 기준 좌우 약 2m (= 기본 간격 4m).
 // 항상 정확히 4m 간격인 건 아니며, 더 큰 용량 펌프를 쓰면 그만큼 더 넓게 띄워 설치할 수 있습니다.
 export const ION_PUMP_DEFAULT_SPACING_M = 4;
-
-// 특정 간격(spacingM)으로 설치했을 때, 그 구간 중앙(가장 먼 지점)의 압력이 목표치를 넘지 않도록
-// 하는 데 필요한 국소 배기속도(L/s). 간격이 넓을수록(=구간이 길수록) 더 큰 용량이 필요합니다.
-// 근사: 중앙지점 압력 ≈ (구간 가스부하)/S_pump + 컨덕턴스 손실분. 여기서는 간단히
-// "구간 가스부하 / 목표압력"을 국소 요구속도로 잡고, 컨덕턴스 손실만큼 여유(50%)를 더 둡니다.
-function requiredSpeedForSpacing(outgassingLoadPerMeter, spacingM, pipeInnerDiameterCm, targetPressureTorr) {
-  const segmentLoad = outgassingLoadPerMeter * spacingM;
-  const baseSpeed = targetPressureTorr > 0 ? segmentLoad / targetPressureTorr : 0;
-
-  // 컨덕턴스 손실 보정: 간격의 절반 거리를 흐르는 동안의 컨덕턴스가 낮으면 그만큼 속도를 더 키움
-  const halfSpacingCm = (spacingM / 2) * 100;
-  const conductance = tubeConductance(pipeInnerDiameterCm, halfSpacingCm);
-  const effectiveSpeed = Number.isFinite(conductance) ? effectivePumpingSpeed(baseSpeed, conductance) : baseSpeed;
-  // effectiveSpeed <= baseSpeed 이므로, baseSpeed를 그대로 요구치로 쓰지 않고 손실을 보상해 역산
-  if (!(effectiveSpeed > 0)) {
-    return baseSpeed;
-  }
-  return baseSpeed * (baseSpeed / effectiveSpeed);
-}
-
-export function calculateIonPumpLayout({
-  scopeMode,
-  totalOutgassingLoadTorrLps,
-  scopeLengthM,
-  pipeInnerDiameterMm,
-  targetPressureTorr,
-  desiredSpacingM, // 사용자가 직접 지정하는 설치 간격(m). 지정 안 하면 기본 4m 사용.
-}) {
-  const requiredSpeed = targetPressureTorr > 0 ? totalOutgassingLoadTorrLps / targetPressureTorr : 0;
-  const designSpeed = applyOverspecMargin(requiredSpeed);
-
-  if (scopeMode !== "beamline_segment" || !(scopeLengthM > 0)) {
-    // ⭐ 사용자 요구: 용량 우선 증가, 300L/s 이후 개수 증가
-    const optimalChoice = pickOptimalIonPumpModel(designSpeed, 0, 0);
-    const model = optimalChoice.model;
-    const chamberPumpCount = optimalChoice.pumpCount;
-    return {
-      pumpModel: model?.model ?? null,
-      pumpSpeedLps: model?.speedLps ?? null,
-      pumpCount: chamberPumpCount,
-      spacingM: 0,
-      positions: Array.from({ length: chamberPumpCount }, () => ({
-        distanceFromStartM: 0,
-        pumpModel: model?.model ?? null,
-      })),
-      requiredSpeedLps: requiredSpeed,
-      designSpeedLps: designSpeed,
-      coverageCheck: true,
-    };
-  }
-
-  const outgassingPerMeter = totalOutgassingLoadTorrLps / scopeLengthM;
-  const pipeInnerDiameterCm = (pipeInnerDiameterMm || 25) / 10;
-  const spacingM = desiredSpacingM > 0 ? desiredSpacingM : ION_PUMP_DEFAULT_SPACING_M;
-
-  // 지정된 간격으로 균등 분할(펌프는 각 구간 "중앙"에 배치 — 좌우 절반씩 영향권을 나눠 커버)
-  const pumpCount = Math.max(1, Math.round(scopeLengthM / spacingM));
-  const actualSpacingM = scopeLengthM / pumpCount;
-
-  // 이 간격에서 실제로 필요한 국소(대당) 배기속도를 계산해, 간격이 넓을수록 더 큰 용량을 자동 선정
-  const requiredSpeedPerPump = applyOverspecMargin(
-    requiredSpeedForSpacing(outgassingPerMeter, actualSpacingM, pipeInnerDiameterCm, targetPressureTorr),
-  );
-  // ⭐ 사용자 요구: 용량 우선 증가(300L/s까지), 빔라인 길면 400/500L/s 고려
-  const optimalChoice = pickOptimalIonPumpModel(requiredSpeedPerPump, scopeLengthM, 0);
-  const model = optimalChoice.model;
-
-  const positions = Array.from({ length: pumpCount }, (_, index) => ({
-    distanceFromStartM: Number((actualSpacingM * (index + 0.5)).toFixed(2)),
-    pumpModel: model?.model ?? null,
-  }));
-
-  return {
-    pumpModel: model?.model ?? null,
-    pumpSpeedLps: model?.speedLps ?? null,
-    pumpCount,
-    spacingM: Number(actualSpacingM.toFixed(2)),
-    positions,
-    requiredSpeedLps: requiredSpeed,
-    requiredSpeedPerPumpLps: requiredSpeedPerPump,
-    designSpeedLps: designSpeed,
-    coverageCheck: model ? model.speedLps >= requiredSpeedPerPump : false,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // 통합 진공도 시뮬레이션 - 전체 공정을 하나로 이어붙인 P(t)
@@ -492,7 +358,9 @@ export function calculateIonPumpLayout({
 // 도구입니다. 그래서 결과가 저절로 잘 나오게 만드는 자동 장치(압력이 충분히 낮아질 때까지 기다렸다
 // 터보를 닫기, 이온펌프 강제 기동 등)를 두지 않습니다.
 //  - 운전 조건(펌프 규격·대수, 승온/유지/냉각 시간, 이온펌프 ON·터보 밸브 닫기 시점)은 전부 입력값.
-//  - 입력대로 했을 때 압력이 튀거나 정체되거나 목표에 못 미치면 그대로 결과와 경고에 나옵니다.
+//  - 입력대로 했을 때 압력이 튀거나 정체되면 그대로 결과와 경고에 나옵니다.
+//  - 목표 압력 기준(도달/미달 판정)은 두지 않습니다. 결과는 베이크아웃 전체(냉각 포함)가 끝난 시점과
+//    그 후 24h·48h 뒤 압력(POST_BAKE_CHECKPOINT_HOURS) 값 그대로입니다.
 //  - 근거가 약한 상수는 VACUUM_MODEL_PARAMETERS의 범위로 두고, 낙관/기준/비관 3세트로 돌려 범위 표시.
 // 물리 근거가 있는 부분(암시적 적분, 벽 온도 2단 지연 구조, 압력의존 이온펌프 속도)은 유지합니다.
 
@@ -567,6 +435,28 @@ function aggregateSurfacesByMaterial(surfaces) {
   return Array.from(byKey, ([materialKey, areaCm2]) => ({ materialKey, areaCm2 }));
 }
 
+// 기록된 시계열에서 시각 t의 압력(log 보간)·온도(선형 보간). 같은 시각 점이 여럿이면 뒤쪽(다음 단계 시작) 값.
+function interpolatePointAt(timeSeries, t) {
+  let i = timeSeries.findIndex((p) => p.t > t + 1e-9);
+  if (i < 0) {
+    return timeSeries[timeSeries.length - 1];
+  }
+  if (i === 0) {
+    return timeSeries[0];
+  }
+  const a = timeSeries[i - 1];
+  const b = timeSeries[i];
+  if (Math.abs(a.t - t) < 1e-9 || b.t === a.t) {
+    return a;
+  }
+  const r = (t - a.t) / (b.t - a.t);
+  return {
+    t,
+    pressure: 10 ** (Math.log10(a.pressure) + (Math.log10(b.pressure) - Math.log10(a.pressure)) * r),
+    temperature: a.temperature + (b.temperature - a.temperature) * r,
+  };
+}
+
 function describeEvent(event, anchors) {
   const anchorLabel = { bakeStart: "가열 시작", holdingStart: "유지 시작", coolingStart: "냉각 시작", coolingEnd: "냉각 끝" }[
     event.anchor
@@ -585,7 +475,7 @@ function describeEvent(event, anchors) {
 //   ionPumpSpeedLpsTotal (포트 컨덕턴스 반영 실효 정격 합계),
 //   baking: { heating:{startTemp,targetTemp,duration}, holding:{temperature,duration}, cooling:{targetTemp,duration} },
 //   ionPumpOnEvent, turboCloseEvent: { mode: "time"|"pressure", anchor, offsetHours, pressureTorr },
-//   observationHours (냉각 후 상온 관찰), targetPressureTorr, leakLoadTorrLps, preBakeTurboHours,
+//   observationHours (냉각 후 상온 계산 구간, 최소 마지막 결과 시점까지), leakLoadTorrLps, preBakeTurboHours,
 //   modelParams (resolveModelParameters 결과, 없으면 기준값)
 // }
 export function simulateFullVacuumProcess(config) {
@@ -596,7 +486,6 @@ export function simulateFullVacuumProcess(config) {
     pipeLengthCm,
     ionPumpSpeedLpsTotal,
     baking,
-    targetPressureTorr,
     leakLoadTorrLps = 0,
     preBakeTurboHours = VACUUM_PROCESS_DEFAULTS.preBakeTurboHours,
     ionHeatingDurationHours = DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
@@ -641,7 +530,8 @@ export function simulateFullVacuumProcess(config) {
   const heatingHours = Math.max(baking.heating.duration, 0);
   const holdingHours = Math.max(baking.holding.duration, 0);
   const coolingHours = Math.max(baking.cooling.duration, 0);
-  const observeHours = Math.max(observationHours, 0);
+  const lastCheckpointHours = Math.max(0, ...POST_BAKE_CHECKPOINT_HOURS);
+  const observeHours = Math.max(Number(observationHours) || 0, lastCheckpointHours);
 
   const anchors = {};
   anchors.bakeStart = roughingHours + preBakeHours;
@@ -673,7 +563,7 @@ export function simulateFullVacuumProcess(config) {
     },
     {
       key: "observe",
-      name: "상온 관찰 (최종 도달 확인)",
+      name: "상온 (베이크아웃 종료 후)",
       duration: observeHours,
       tempAt: (localHour) =>
         bakeWallTemperatureDuringCooling(coolingHours + localHour, holdTemp, ambientTemp, coolingHours, modelParams),
@@ -854,7 +744,7 @@ export function simulateFullVacuumProcess(config) {
           code: "switch_spike",
           message: `터보 밸브 닫은 뒤 압력이 ${pressureAtTurboClose.toExponential(2)} → ${peak.pressure.toExponential(2)} Torr(×${(peak.pressure / pressureAtTurboClose).toFixed(1)})로 튐 (${peak.t.toFixed(1)}h) — 전환이 이르거나 이온펌프 용량 부족`,
         });
-      } else if (coveredHours >= 1 && last.pressure >= pressureAtTurboClose * SWITCH_STALL_RATIO && last.pressure > targetPressureTorr) {
+      } else if (coveredHours >= 1 && last.pressure >= pressureAtTurboClose * SWITCH_STALL_RATIO) {
         warnings.push({
           level: "warn",
           code: "switch_stall",
@@ -868,19 +758,12 @@ export function simulateFullVacuumProcess(config) {
     }
   }
 
-  // ── 목표 도달 판정: 터보 밸브가 완전히 닫힌 뒤(이온펌프 단독 상태) 압력이 목표 이하로 내려가
-  // 시뮬레이션 끝까지 그 아래에 머무는 첫 시점. 터보가 붙어 있을 때 잠깐 낮은 값은 도달로 보지 않음.
-  let targetReachedHour = null;
-  if (turboValveClosedHour != null && finalPressureTorr <= targetPressureTorr) {
-    for (let i = timeSeries.length - 1; i >= 0; i -= 1) {
-      const point = timeSeries[i];
-      if (point.t < turboValveClosedHour || point.pressure > targetPressureTorr) {
-        break;
-      }
-      targetReachedHour = point.t;
-    }
-  }
-  const targetReached = targetReachedHour != null;
+  // ── 결과 시점 압력: 베이크아웃 전체(냉각 포함) 종료 시점 + POST_BAKE_CHECKPOINT_HOURS
+  const checkpoints = POST_BAKE_CHECKPOINT_HOURS.map((offsetHours) => {
+    const t = anchors.coolingEnd + offsetHours;
+    const point = interpolatePointAt(timeSeries, t);
+    return { offsetHours, t, pressureTorr: point.pressure, temperatureC: point.temperature };
+  });
 
   return {
     timeSeries,
@@ -890,11 +773,7 @@ export function simulateFullVacuumProcess(config) {
     turboValveClosedHour,
     ionPumpActivationHour: activationHour,
     finalPressureTorr,
-    targetPressureTorr,
-    targetReached,
-    targetReachedHour,
-    targetReachedHoursFromBakeStart: targetReached ? targetReachedHour - anchors.bakeStart : null,
-    shortfallFactor: finalPressureTorr > 0 && targetPressureTorr > 0 ? finalPressureTorr / targetPressureTorr : null,
+    checkpoints,
     warnings,
     finalGasLoadTorrLps: lastGasLoad,
     ionEffectiveSpeedFinalLps: lastIonEffectiveSpeed,
@@ -918,20 +797,13 @@ export function variableModelParameterKeys() {
     .map(([key]) => key);
 }
 
+// 결과 시점(냉각 끝 / +24h / +48h)별 압력의 최소~최대(여러 파라미터 세트의 포락선).
 function envelopeOf(runs) {
-  const finals = runs.map((r) => r.finalPressureTorr).filter((v) => Number.isFinite(v));
-  const reachedRuns = runs.filter((r) => r.targetReached);
-  const reachHours = reachedRuns.map((r) => r.targetReachedHoursFromBakeStart);
-  return {
-    finalPressureMin: Math.min(...finals),
-    finalPressureMax: Math.max(...finals),
-    reachedAll: reachedRuns.length === runs.length,
-    reachedAny: reachedRuns.length > 0,
-    reachHoursFromBakeStartMin: reachHours.length ? Math.min(...reachHours) : null,
-    reachHoursFromBakeStartMax: reachedRuns.length === runs.length && reachHours.length ? Math.max(...reachHours) : null,
-    shortfallFactorMax: Math.max(...runs.map((r) => r.shortfallFactor ?? 0)),
-    runCount: runs.length,
-  };
+  const checkpoints = runs[0].checkpoints.map((checkpoint, i) => {
+    const values = runs.map((r) => r.checkpoints[i].pressureTorr).filter((v) => Number.isFinite(v));
+    return { offsetHours: checkpoint.offsetHours, min: Math.min(...values), max: Math.max(...values) };
+  });
+  return { checkpoints, runCount: runs.length };
 }
 
 // 시간축이 같은 결과들(같은 단계 시간·dt)의 시점별 최소/최대 압력 — 차트의 범위 띠.
@@ -960,21 +832,25 @@ export function simulateVacuumProcessRange(config, { overrides = {}, sensitivity
         const low = runWith({ ...nominalParams, [key]: spec.low });
         const high = runWith({ ...nominalParams, [key]: spec.high });
         runs.push(low, high);
+        // 결과 시점 중 영향이 가장 큰 곳의 배수 — 큰 순서가 피팅 우선순위
+        const spread = Math.max(
+          ...nominal.checkpoints.map((checkpoint, i) => {
+            const values = [checkpoint.pressureTorr, low.checkpoints[i].pressureTorr, high.checkpoints[i].pressureTorr];
+            return Math.max(...values) / Math.min(...values);
+          }),
+        );
         sensitivityRows.push({
           key,
           label: spec.label,
           unit: spec.unit,
           basis: spec.basis,
           values: [spec.low, spec.nominal, spec.high],
-          low: { finalPressureTorr: low.finalPressureTorr, reachHours: low.targetReachedHoursFromBakeStart, targetReached: low.targetReached },
-          high: { finalPressureTorr: high.finalPressureTorr, reachHours: high.targetReachedHoursFromBakeStart, targetReached: high.targetReached },
-          // 최종압 영향 크기(배수) — 큰 순서가 피팅 우선순위
-          finalPressureSpread:
-            Math.max(low.finalPressureTorr, high.finalPressureTorr, nominal.finalPressureTorr) /
-            Math.min(low.finalPressureTorr, high.finalPressureTorr, nominal.finalPressureTorr),
+          low: low.checkpoints.map((c) => c.pressureTorr),
+          high: high.checkpoints.map((c) => c.pressureTorr),
+          spread,
         });
       });
-    sensitivityRows.sort((a, b) => b.finalPressureSpread - a.finalPressureSpread);
+    sensitivityRows.sort((a, b) => b.spread - a.spread);
   }
   return { nominal, envelope: envelopeOf(runs), band: pressureBandOf(runs), sensitivity: sensitivityRows };
 }
@@ -982,16 +858,13 @@ export function simulateVacuumProcessRange(config, { overrides = {}, sensitivity
 // ---------------------------------------------------------------------------
 // 설계 비교표(스윕): 베이크 유지시간 × 이온펌프 구성 × 터보 대수
 // ---------------------------------------------------------------------------
-// 스윕은 조합이 많아 각 칸을 기준 + 낙관/비관 코너 3세트로만 돌립니다(단일 시뮬레이션의
-// 민감도 포함 범위보다 좁을 수 있음).
+// 각 칸은 결과 시점(냉각 끝 / +24h / +48h) 압력. 조합이 많아 기준 + 낙관/비관 코너 3세트로만 범위를
+// 냅니다(단일 시뮬레이션의 민감도 포함 범위보다 좁을 수 있음).
 function summarizeRun(result) {
   return {
-    finalPressureTorr: result.finalPressureTorr,
-    targetReached: result.targetReached,
-    targetReachedHoursFromBakeStart: result.targetReachedHoursFromBakeStart,
-    shortfallFactor: result.shortfallFactor,
+    checkpoints: result.checkpoints.map((c) => ({ offsetHours: c.offsetHours, pressureTorr: c.pressureTorr })),
     errorCount: result.warnings.filter((w) => w.level === "error").length,
-    warnings: result.warnings.map((w) => ({ level: w.level, code: w.code })),
+    warnings: result.warnings.map((w) => ({ level: w.level, code: w.code, message: w.message })),
   };
 }
 
@@ -1001,66 +874,14 @@ function withHolding(baseConfig, holdingHours) {
 
 const yieldToEventLoop = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-// 목표를 만족하는 최소 유지시간(h). scenarios에 든 파라미터 세트 "모두"에서 도달해야 만족으로 봅니다
-// (["nominal"] = 기준값 기준, ["nominal","optimistic","pessimistic"] = 범위 전체 보수 판정).
-// 유지시간이 길수록 유리하다는 단조성을 가정한 이분탐색이며, maxHours로도 미달이면 hours=null.
-export async function findMinimumHoldingHours(
-  baseConfig,
-  { scenarios = ["nominal"], minHours = 0, maxHours = 96, resolutionHours = 2, overrides = {} } = {},
-) {
-  const paramSets = scenarios.map((s) => resolveModelParameters(s, overrides));
-  const evaluate = (hours) => {
-    const runs = paramSets.map((modelParams) => simulateFullVacuumProcess({ ...withHolding(baseConfig, hours), modelParams }));
-    return { ok: runs.every((r) => r.targetReached), runs, hours };
-  };
-  const top = evaluate(maxHours);
-  if (!top.ok) {
-    return { hours: null, envelope: envelopeOf(top.runs) };
-  }
-  let lo = Math.floor(minHours / resolutionHours);
-  let hi = Math.ceil(maxHours / resolutionHours);
-  let best = top;
-  const bottom = evaluate(lo * resolutionHours);
-  if (bottom.ok) {
-    return { hours: lo * resolutionHours, envelope: envelopeOf(bottom.runs) };
-  }
-  while (hi - lo > 1) {
-    const mid = Math.floor((lo + hi) / 2);
-    await yieldToEventLoop();
-    const r = evaluate(mid * resolutionHours);
-    if (r.ok) {
-      hi = mid;
-      best = r;
-    } else {
-      lo = mid;
-    }
-  }
-  return { hours: Math.min(hi * resolutionHours, maxHours), envelope: envelopeOf(best.runs) };
-}
-
-// options: {
-//   holdingHoursList: [h...], ionOptions: [{ label, ionPumpSpeedLpsTotal }], turboCounts: [n...],
-//   findMinimumHolding (기본 true), maxHoldingHours (기본 96), resolutionHours (기본 2), overrides, onProgress(done, total)
-// }
-// 반환 rows: 이온펌프 구성 × 터보 대수마다
-//   { ionLabel, turboCount, cells: [{ holdingHours, nominal, envelope }], minHolding: { nominal, conservative } }
-//   minHolding.nominal = 기준값으로 목표를 맞추는 최소 유지시간, conservative = 범위 3세트 모두 맞추는 최소 유지시간
+// options: { holdingHoursList: [h...], ionOptions: [{ label, ionPumpSpeedLpsTotal }], turboCounts: [n...], overrides, onProgress(done, total) }
+// 반환 rows: 이온펌프 구성 × 터보 대수마다 { ionLabel, ionPumpSpeedLpsTotal, turboCount, cells: [{ holdingHours, nominal, envelope }] }
 export async function sweepVacuumDesign(baseConfig, options) {
-  const {
-    holdingHoursList,
-    ionOptions,
-    turboCounts,
-    findMinimumHolding = true,
-    maxHoldingHours = 96,
-    resolutionHours = 2,
-    overrides = {},
-    onProgress,
-  } = options;
-  const scenarios = ["nominal", "optimistic", "pessimistic"];
-  const paramSets = scenarios.map((s) => resolveModelParameters(s, overrides));
+  const { holdingHoursList, ionOptions, turboCounts, overrides = {}, onProgress } = options;
+  const paramSets = ["nominal", "optimistic", "pessimistic"].map((s) => resolveModelParameters(s, overrides));
   const combos = [];
   ionOptions.forEach((ion) => turboCounts.forEach((turboCount) => combos.push({ ion, turboCount })));
-  const total = combos.length * (holdingHoursList.length + (findMinimumHolding ? 1 : 0));
+  const total = combos.length * holdingHoursList.length;
   let done = 0;
   const rows = [];
   for (const { ion, turboCount } of combos) {
@@ -1073,80 +894,11 @@ export async function sweepVacuumDesign(baseConfig, options) {
       onProgress?.(done, total);
       await yieldToEventLoop();
     }
-    const minHolding = {};
-    if (findMinimumHolding) {
-      const common = { maxHours: maxHoldingHours, resolutionHours, overrides };
-      minHolding.nominal = await findMinimumHoldingHours(comboConfig, { ...common, scenarios: ["nominal"] });
-      minHolding.conservative = await findMinimumHoldingHours(comboConfig, { ...common, scenarios });
-      done += 1;
-      onProgress?.(done, total);
-    }
-    rows.push({ ionLabel: ion.label, ionPumpSpeedLpsTotal: ion.ionPumpSpeedLpsTotal, turboCount, cells, minHolding });
+    rows.push({ ionLabel: ion.label, ionPumpSpeedLpsTotal: ion.ionPumpSpeedLpsTotal, turboCount, cells });
   }
-  return { rows, holdingHoursList, targetPressureTorr: baseConfig.targetPressureTorr, maxHoldingHours, resolutionHours };
+  return { rows, holdingHoursList, checkpointHours: POST_BAKE_CHECKPOINT_HOURS };
 }
 
-// ---------------------------------------------------------------------------
-// 목표압력별 필요 이온펌프 용량 역산
-// ---------------------------------------------------------------------------
-// 터보 밸브가 닫힌 뒤(이온펌프 단독)의 최종 상태에서
-//   Q_final = Q_기타 + a·S,  Q_final = P·S·f(P)·c   (a = 이온펌프 자체 부하 / 정격)
-//   → 목표압력 P*에서 필요한 정격 S = Q_기타 / (P*·f(P*)·c − a)
-// 터보가 끝까지 안 닫힌 조건이면 역산 근거가 없으므로 NaN.
-export function estimateRequiredIonPumpSpeed(configWithoutIonSpeed, referenceSpeedLps, targetPressureTorr) {
-  const modelParams = configWithoutIonSpeed.modelParams ?? NOMINAL_MODEL_PARAMETERS;
-  const probe = simulateFullVacuumProcess({ ...configWithoutIonSpeed, ionPumpSpeedLpsTotal: referenceSpeedLps, targetPressureTorr });
-  if (probe.turboValveClosedHour == null || probe.ionPumpActivationHour == null) {
-    return { requiredSpeedLps: NaN, qFinalEffective: probe.finalGasLoadTorrLps, probeFinalPressureTorr: probe.finalPressureTorr };
-  }
-  const finalHour = probe.timeSeries[probe.timeSeries.length - 1]?.t ?? 0;
-  const hoursSinceActivation = finalHour - probe.ionPumpActivationHour;
-  const ionStartupPerLps =
-    referenceSpeedLps > 0
-      ? ionPumpStartupLoad(
-          referenceSpeedLps,
-          hoursSinceActivation,
-          configWithoutIonSpeed.ionHeatingDurationHours ?? DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
-          modelParams,
-        ) / referenceSpeedLps
-      : 0;
-  const qFinalEffective = probe.finalGasLoadTorrLps;
-  const qOther = Math.max(0, qFinalEffective - ionStartupPerLps * referenceSpeedLps);
-  const conditioning = ionPumpConditioningFactor(hoursSinceActivation, modelParams);
-  const perLpsCapacity = targetPressureTorr * ionPumpPressureSpeedFactor(targetPressureTorr) * conditioning - ionStartupPerLps;
-  const requiredSpeedLps = targetPressureTorr > 0 && perLpsCapacity > 0 ? qOther / perLpsCapacity : Infinity;
-  return { requiredSpeedLps, qFinalEffective, probeFinalPressureTorr: probe.finalPressureTorr };
-}
-
-// 필요 용량을 만족하는 "동일 용량 N대" 조합 중, 남는 여유(낭비)가 가장 적은 조합을 고릅니다.
-// (여러 용량을 섞는 것보다 같은 모델로 통일하는 편이 실무에서 부품 관리가 쉬움)
-export function pickUniformIonPumpCombo(requiredSpeedLps, maxCount = 8) {
-  if (!(requiredSpeedLps > 0)) {
-    return { speedLps: ION_PUMPS[0].speedLps, count: 1, totalSpeedLps: ION_PUMPS[0].speedLps };
-  }
-
-  let best = null;
-  ION_PUMPS.forEach((pump) => {
-    const count = Math.min(maxCount, Math.max(1, Math.ceil(requiredSpeedLps / pump.speedLps)));
-    const totalSpeedLps = count * pump.speedLps;
-    if (totalSpeedLps < requiredSpeedLps) {
-      return; // maxCount 제한으로도 못 채우는 조합은 후보에서 제외
-    }
-    const waste = totalSpeedLps - requiredSpeedLps;
-    if (!best || waste < best.waste) {
-      best = { speedLps: pump.speedLps, count, totalSpeedLps, waste };
-    }
-  });
-
-  // 어떤 조합도 maxCount 안에서 못 채우면(용량이 매우 클 때), 가장 큰 모델로 최대한 채움
-  if (!best) {
-    const largest = [...ION_PUMPS].sort((a, b) => b.speedLps - a.speedLps)[0];
-    const count = maxCount;
-    best = { speedLps: largest.speedLps, count, totalSpeedLps: largest.speedLps * count, waste: 0 };
-  }
-
-  return best;
-}
 
 // 구간 길이 위에 N대를 "중앙 배치"(효과범위 개념)로 균등 분산한 위치 목록 생성
 export function distributeIonPumpPositions(scopeLengthM, count) {
