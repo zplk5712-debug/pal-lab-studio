@@ -202,7 +202,8 @@ async function main() {
     volumeLiters,
     surfaces,
     roughingSpeedLps,
-    turboSpeedLps,
+    turboUnitSpeedLps: turboSpeedLps,
+    turboCount: 1,
     pipeDiameterCm,
     pipeLengthCm,
     ionPumpSpeedLpsTotal,
@@ -227,8 +228,14 @@ async function main() {
   });
 
   console.log(`\n이온펌프 활성화: ${result2.ionPumpActivationHour?.toFixed(2)}h`);
-  console.log(`터보 해체: ${result2.turboDetachHour?.toFixed(2)}h`);
+  console.log(`터보 밸브 닫기: ${result2.turboDetachHour?.toFixed(2)}h (전환 조건은 기본값: 이온 2e-6@유지시작, 터보 냉각시작+8h)`);
   console.log(`최종 압력: ${result2.finalPressureTorr.toExponential(2)} Torr`);
+  console.log(
+    result2.targetReached
+      ? `목표 ${cfg.targetPressureTorr.toExponential(1)} 도달: 베이크 시작 후 ${result2.targetReachedHoursFromBakeStart.toFixed(1)}h`
+      : `목표 ${cfg.targetPressureTorr.toExponential(1)} 미달: ×${result2.shortfallFactor.toFixed(2)}`,
+  );
+  result2.warnings.forEach((w) => console.log(`  [${w.level}] ${w.message}`));
 
   // 냉각 구간에서 계단/평평한 구간이 있는지 자동 점검
   const cooling = result2.timeSeries.filter((p) => p.stageName === "냉각");

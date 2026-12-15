@@ -27,12 +27,6 @@ export const PUMP_OVERSPEC_FACTOR = 1.2;
 export const VACUUM_PROCESS_DEFAULTS = {
   targetPressureTorr: 2e-9, // 최소 충족 목표 (2.0 × 10⁻⁹ Torr)
   turboStartTorr: 1e-2, // 러핑펌프 단독 배기로 이 압력 이하 도달 시 터보 기동
-  // ⭐ 실무 확인 반영: 이온펌프는 유지(홀딩) 단계 중 압력이 이 값 이하로 내려갔을 때만
-  // 켭니다(다른 단계에서는 켜지지 않음 — simulateFullVacuumProcess의 shouldActivateIonPump
-  // 참고). 너무 이른 단계(가열 중 등)에서 켜지면 막 켜진 이온펌프 자체의 아웃게싱이 그
-  // 시점의 낮은 가스부하에 비해 상대적으로 커서 압력이 순간적으로 튀는 비현실적 결과가
-  // 나옵니다.
-  ionPumpActivationTorr: 2e-6,
   atmosphericPressureTorr: 760,
   // 베이킹 시작 전 상온에서 터보로 미리 배기하는 시간. 실무 확인: 1~24시간 사이에서 그때그때
   // 상황에 따라 다르고, 고정적으로 하루씩 돌리는 경우는 오히려 드뭅니다 — 특정 값을 "표준"으로
@@ -47,17 +41,30 @@ export const VACUUM_PROCESS_DEFAULTS = {
 // 상대적으로 더 유리해집니다. 그래서 진공이 충분히 좋아진 뒤에는 터보를 마저 유지해도
 // 실질적인 배기 기여가 이미 작아져 있고, 이 시점에 터보를 떼어내도 압력에 거의 영향이
 // 없습니다(반대로 아직 압력이 높은 초반에는 터보가 정격에 가깝게 기여합니다).
-// S_turbo_effective = S_turbo × P / (P + TURBO_H2_COMPRESSION_REFERENCE_TORR)
-export const TURBO_H2_COMPRESSION_REFERENCE_TORR = 1e-6;
+// S_turbo_effective = S_turbo × P / (P + VACUUM_MODEL_PARAMETERS.turboH2ReferenceTorr)
 
-// ⭐ 실무 확인 반영: 터보+러핑 세트는 정해진 "시각"이 아니라, 압력이 이 값(2×10⁻⁸ Torr) 이하로
-// 내려갔을 때 해체합니다. 이온펌프 액티베이션 문턱(2e-6 Torr)보다 100배 더 낮은 압력이라,
-// 그 시점엔 이온펌프가 이미 충분히 오래 안정적으로 돌고 있어 두 사건(액티베이션/해체)이 겹쳐
-// 지그재그가 생기는 일이 없습니다.
-// ⭐ 압력만으로 판단하면 120°C 유지 중에도 해체가 일어나는 문제가 있어, 실제 작업 순서대로
-// "냉각 단계 이후 + 이온펌프 ON + 이 압력 이하" 세 조건을 모두 만족할 때 밸브를 닫습니다
-// (TURBO_VALVE_CLOSE_RAMP_HOURS 동안 램프). 이온펌프를 강제로 켜는 일은 없습니다.
-export const TURBO_DETACH_PRESSURE_TORR = 2e-8;
+// ---------------------------------------------------------------------------
+// 터보 → 이온펌프 전환 (전부 사용자 입력 — 시뮬레이션이 알아서 기다리거나 강제로 켜지 않음)
+// ---------------------------------------------------------------------------
+// 각 이벤트(이온펌프 ON, 터보 밸브 닫기)는 다음 중 하나로 지정합니다.
+//   mode "time"    : 기준 시점(anchor) + offsetHours 에 실행
+//   mode "pressure": 기준 시점 + offsetHours 이후, 압력이 pressureTorr 이하가 되는 순간 실행
+//                    (조건을 끝내 못 만족하면 실행되지 않고 결과에 "미실행"으로 표시)
+// 너무 일찍 닫거나, 이온펌프 없이 닫으면 압력이 튀거나 정체되는 것이 그대로 결과에 나옵니다.
+export const SWITCH_ANCHOR_OPTIONS = [
+  { value: "bakeStart", label: "가열 시작" },
+  { value: "holdingStart", label: "유지 시작" },
+  { value: "coolingStart", label: "냉각 시작" },
+  { value: "coolingEnd", label: "냉각 끝" },
+];
+export const SWITCH_MODE_OPTIONS = [
+  { value: "time", label: "시간 지정" },
+  { value: "pressure", label: "압력 조건" },
+];
+export const DEFAULT_ION_PUMP_ON_EVENT = { mode: "pressure", anchor: "holdingStart", offsetHours: 0, pressureTorr: 2e-6 };
+export const DEFAULT_TURBO_CLOSE_EVENT = { mode: "time", anchor: "coolingStart", offsetHours: 8, pressureTorr: 2e-8 };
+// 베이크 냉각 이후 상온에서 지켜보는 구간(h). 도달 여부·최종압은 이 구간 끝 기준.
+export const DEFAULT_OBSERVATION_HOURS = 24;
 
 // 러핑펌프 (드라이펌프, 오일 오염 없음). 특정 제조사 모델명이 아니라 용량으로만 구분합니다.
 // 자동 추천값을 기본으로 제시하되 사용자가 직접 선택 가능.
@@ -121,7 +128,7 @@ export const ION_PUMP_PORT_NOMINAL_LENGTH_CM = 10;
 // 로 커져서, 예전 c값(챔버 온도 기준 배수 ~27배로 튜닝됨) 그대로 쓰면 액티베이션 순간 부하가
 // mTorr 단위로 튀는 비현실적인 스파이크가 났습니다. 배수가 커진 만큼(약 16배) c를 줄여
 // 이전과 비슷한 체감 크기로 되돌렸습니다.
-export const ION_PUMP_STARTUP_OUTGASSING = { c: 3e-9, n: 2 };
+// → c, n 값은 VACUUM_MODEL_PARAMETERS(ionStartupOutgassingC / ionStartupOutgassingN)로 이동.
 
 // ⭐ 실무 확인 반영: 이온펌프 자체의 액티베이션 히팅은 챔버 베이킹과 별개로, 세기 조절이
 // 되지 않는 단순 On/Off 방식입니다 — 켜면 수분 내로 목표 온도(약 200°C)까지 빠르게
@@ -199,34 +206,16 @@ export const OUTGASSING_TEMP_DOUBLING_C = 20;
 // 뒤에도 대략 하루(기본 24시간) 정도는 압력이 계속 나빠지다가, 그 이후 새로 나온 가스가 다
 // 빠지면서 비로소 개선되기 시작합니다. 이 "새로 풀려나는 가스 뭉치"를 가열 시작 시점부터의
 // 경과시간에 대한 종형(rise-then-decay) 곡선으로 근사합니다 — 자세한 식은
-// bulkDiffusionBumpShape() 참고.
-export const OUTGASSING_BULK_BUMP_PEAK_HOURS = 24; // 정점까지 걸리는 시간(가열 시작 기준)
-export const OUTGASSING_BULK_BUMP_SCALE = 8; // q1 대비 정점에서의 배수(가속 배수 1 초과분에 곱함)
-// ⭐ 정점 이후 감쇠 시정수. 정점(24h)과 같은 시정수를 재사용하면 48시간 유지해도 거의 안
-// 줄어드는 문제가 있어 짧게 잡았는데, 2h는 반대로 너무 짧아 120°C 유지 중(정점 후 수 시간)에
-// 버블이 사실상 0이 되면서 압력이 몇 자릿수 급락했습니다. 벌크 확산(H2O·H2)은 수~십 시간
-// 규모로 빠지므로 10h로 둡니다 — 유지 48h 끝에는 정점의 약 4%가 남아 냉각 초반까지 서서히
-// 개선되는 곡선이 됩니다.
-export const OUTGASSING_BULK_BUMP_FALL_TAU_HOURS = 10;
+// bulkDiffusionBumpShape() 참고. 정점 시각·크기·감쇠 시정수는 VACUUM_MODEL_PARAMETERS에 있습니다.
 
 // ---------------------------------------------------------------------------
-// 전 공정 시뮬레이션 적분/전환 설정 (simulateFullVacuumProcess)
+// 전 공정 시뮬레이션 적분 설정 (simulateFullVacuumProcess) — 물리/수치 근거 있음, 고정
 // ---------------------------------------------------------------------------
 // 압력은 V·dP/dt = Q − S(P)·P 를 암시적 오일러로 적분합니다(매 스텝 S(P)를 새 압력으로 자기
 // 일관되게 풂 — "직전 압력 기준 배수" 한 스텝 지연에서 생기던 지그재그 제거).
 export const SIMULATION_TIME_STEP_HOURS = 0.02;
-// 화면/결과용 기록 간격(적분은 위 스텝으로 하고, 이 간격마다 + 단계 경계·이벤트 시점에 기록).
+// 화면/결과용 기록 간격(적분은 위 스텝으로 하고, 이 간격마다 + 단계 경계에 기록).
 export const SIMULATION_OUTPUT_INTERVAL_HOURS = 0.1;
-
-// 터보 게이트밸브를 닫는 데 걸리는 시간(배기 기여가 이 시간 동안 선형으로 0까지 줄어듦).
-// 밸브를 한 번에 "툭" 끊는 계단 대신 실제 조작처럼 짧은 램프로 넘깁니다.
-export const TURBO_VALVE_CLOSE_RAMP_HOURS = 0.25;
-
-// 베이크 냉각: 히터를 끄면 재킷(히팅테이프·단열재)이 먼저 식고, 챔버 벽은 그 재킷을 따라
-// 한 박자 늦게 식습니다(2단 1차 지연). 시정수는 사용자가 입력한 냉각 시간에 비례:
-// 재킷 τ = 냉각시간/4, 벽 τ = 냉각시간/8. 아웃게싱은 "벽 온도"를 따릅니다.
-export const BAKE_COOLING_JACKET_TAU_FRACTION = 1 / 4;
-export const BAKE_COOLING_WALL_TAU_FRACTION = 1 / 8;
 
 // 이온펌프 배기속도의 압력 의존성(정격 대비 비율, N2 기준 일반적인 다이오드형 카탈로그
 // 곡선 모양의 근사). 1e-6~1e-5 Torr 부근에서 정격, UHV로 갈수록 줄어듭니다.
@@ -242,9 +231,68 @@ export const ION_PUMP_SPEED_VS_PRESSURE = [
   [1e-4, 0.85],
 ];
 
-// 이온펌프 컨디셔닝: 막 켠 펌프는 음극 표면이 아직 덜 활성화돼 정격의 일부만 냅니다.
-// 배기속도 배수 = 1 − (1 − initialFraction)·exp(−가동시간/tauHours)  (0.5 → 1, τ 6h)
-export const ION_PUMP_CONDITIONING = { initialFraction: 0.5, tauHours: 6 };
+// ===========================================================================
+// ⭐ 모델 파라미터 (현장 로그 피팅 대상) — 근거가 약한 경험 상수를 전부 여기 한곳에 모읍니다.
+// ===========================================================================
+// 각 항목: { low, nominal, high, pessimistic, unit, label, basis }
+//  - nominal: 기본 시뮬레이션 값
+//  - low/high: 근거가 부족해 그럴 법한 범위. 결과는 낙관/기준/비관 3개 세트로 돌려 범위로 표시
+//  - pessimistic: "high" 또는 "low" — 압력이 더 나쁘게 나오는 쪽(비관 세트에 쓰는 쪽)
+//  - basis: 값의 출처/근거 상태. "추정"은 현장 베이크아웃 압력·온도 로그로 피팅해 바꿀 값입니다.
+// low === high 인 항목은 범위 계산에서 고정(피팅 대상이지만 현재는 단일값).
+// 피팅 시: 현장 로그(시간별 압력·벽온도)를 같은 조건으로 시뮬레이션해 nominal을 맞추고, 오차 폭으로
+// low/high를 좁히면 됩니다(fitting 결과는 resolveModelParameters(..., overrides)로도 주입 가능).
+export const VACUUM_MODEL_PARAMETERS = {
+  bulkBumpPeakHours: {
+    low: 16, nominal: 24, high: 32, pessimistic: "high", unit: "h",
+    label: "벌크 확산 버블 정점 시각(가열 시작 기준)", basis: "추정(실무 감각 '하루쯤 나빠지다 좋아짐')",
+  },
+  bulkBumpScale: {
+    low: 4, nominal: 8, high: 16, pessimistic: "high", unit: "배",
+    label: "버블 정점 크기(q1 × 온도가속 초과분 대비)", basis: "추정",
+  },
+  bulkBumpFallTauHours: {
+    low: 5, nominal: 10, high: 20, pessimistic: "high", unit: "h",
+    label: "버블 정점 이후 감쇠 시정수", basis: "추정(2h는 유지 중 급락을 만들어 폐기)",
+  },
+  ionConditioningInitialFraction: {
+    low: 0.3, nominal: 0.5, high: 0.8, pessimistic: "low", unit: "",
+    label: "이온펌프 기동 직후 배기속도 비율(컨디셔닝 시작값)", basis: "추정",
+  },
+  ionConditioningTauHours: {
+    low: 2, nominal: 6, high: 12, pessimistic: "high", unit: "h",
+    label: "이온펌프 컨디셔닝 시정수", basis: "추정",
+  },
+  coolingJacketTauFraction: {
+    low: 1 / 6, nominal: 1 / 4, high: 1 / 3, pessimistic: "high", unit: "× 냉각시간",
+    label: "냉각 재킷 온도 시정수", basis: "추정(2단 지연 구조는 물리 근거, 값은 미측정)",
+  },
+  coolingWallTauFraction: {
+    low: 1 / 12, nominal: 1 / 8, high: 1 / 6, pessimistic: "high", unit: "× 냉각시간",
+    label: "냉각 챔버 벽 온도 시정수", basis: "추정(2단 지연 구조는 물리 근거, 값은 미측정)",
+  },
+  turboValveRampHours: {
+    low: 0.05, nominal: 0.25, high: 1, pessimistic: "low", unit: "h",
+    label: "터보 게이트밸브 닫힘 램프", basis: "추정(조작 방식에 따라 다름)",
+  },
+  outgassingFloorScale: {
+    low: 1, nominal: 1, high: 1, pessimistic: "high", unit: "배",
+    label: "베이크 후 바닥 탈기율 배수(OUTGASSING_FLOOR_RATES에 곱함)",
+    basis: "고정(피팅 대상) — 최종압을 가장 크게 좌우. PAL 304L 실측(~1e-12 Torr·L/s/cm²) 대비 현재 스테인리스 2e-12",
+  },
+  turboH2ReferenceTorr: {
+    low: 1e-6, nominal: 1e-6, high: 1e-6, pessimistic: "high", unit: "Torr",
+    label: "터보 H2 압축비 한계 기준압", basis: "경험값(고정, 피팅 대상)",
+  },
+  ionStartupOutgassingC: {
+    low: 3e-9, nominal: 3e-9, high: 3e-9, pessimistic: "high", unit: "Torr·L/s per L/s",
+    label: "이온펌프 자체 초기 아웃게싱 계수 c", basis: "경험값(고정, 피팅 대상)",
+  },
+  ionStartupOutgassingN: {
+    low: 2, nominal: 2, high: 2, pessimistic: "low", unit: "",
+    label: "이온펌프 자체 초기 아웃게싱 감쇠 지수 n", basis: "경험값(고정, 피팅 대상)",
+  },
+};
 
 // 배이킹 완료 후 잔류 아웃게싱 감소 배수 (120°C/48h 기준 대략치, 경험적 근사).
 export const BAKING_REFERENCE_DOSE_HOURS_AT_120C = 48;
@@ -276,14 +324,6 @@ export const BAKING_PRESETS = {
     cooling: { targetTemp: 24, duration: 24 },
   },
 };
-
-export const TURBO_DETACH_STAGE_OPTIONS = [
-  { value: "heating", label: "가열 중" },
-  { value: "holding", label: "유지 중" },
-  { value: "cooling", label: "냉각 중 (실무상 대부분 이 단계)" },
-];
-
-export const DEFAULT_TURBO_DETACH_STAGE = "cooling";
 
 export const SCOPE_MODE_OPTIONS = [
   { value: "chamber_only", label: "챔버 단독" },

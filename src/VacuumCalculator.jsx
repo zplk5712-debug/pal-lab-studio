@@ -4,7 +4,9 @@ import {
   BEAMLINE_MAX_REFERENCE_LENGTH_M,
   CF_PORT_SIZES,
   DEFAULT_ION_PUMP_HEATING_DURATION_HOURS,
+  DEFAULT_ION_PUMP_ON_EVENT,
   DEFAULT_ION_PUMP_PORT_SIZE_KEY,
+  DEFAULT_OBSERVATION_HOURS,
   DEFAULT_OUTGASSING_MATERIAL_KEY,
   ION_PUMPS,
   MAX_MODEL_FILE_SIZE_BYTES,
@@ -15,6 +17,9 @@ import {
   ROUGHING_PUMPS,
   SCOPE_MODE_OPTIONS,
   SEAL_TYPE_OPTIONS,
+  DEFAULT_TURBO_CLOSE_EVENT,
+  SWITCH_ANCHOR_OPTIONS,
+  SWITCH_MODE_OPTIONS,
   TURBO_PUMPS,
   VACUUM_MESH_QUALITY_TIERS,
   VACUUM_PROCESS_DEFAULTS,
@@ -33,7 +38,7 @@ import {
   mm2ToCm2,
   mm3ToLiters,
   pickUniformIonPumpCombo,
-  simulateFullVacuumProcess,
+  simulateVacuumProcessRange,
   tubeConductance,
 } from "./vacuumCalculatorUtils";
 
@@ -43,6 +48,62 @@ import VacuumModelViewer from "./VacuumModelViewer";
 import VacuumFullProcessSimulation from "./VacuumFullProcessSimulation";
 import VacuumPartChecklist from "./VacuumPartChecklist";
 import VacuumPressureInput from "./VacuumPressureInput";
+import VacuumDesignSweep from "./VacuumDesignSweep";
+import VacuumRangeSummary from "./VacuumRangeSummary";
+
+// 터보→이온펌프 전환 이벤트(이온펌프 ON / 터보 밸브 닫기) 입력칸. 시간 지정 또는 압력 조건을
+// 사용자가 고릅니다 — 시뮬레이션이 알아서 기다리거나 강제로 켜지 않습니다.
+function SwitchEventFields({ title, event, onChange, defaultExponent }) {
+  const update = (field, value) => onChange({ ...event, [field]: value });
+  return (
+    <div className="load-shape-fields">
+      <div className="field">
+        <span>{title}</span>
+        <select value={event.mode} onChange={(e) => update("mode", e.target.value)}>
+          {SWITCH_MODE_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="field">
+        <span>{event.mode === "pressure" ? "조건 검사 시작 기준" : "기준 시점"}</span>
+        <select value={event.anchor} onChange={(e) => update("anchor", e.target.value)}>
+          {SWITCH_ANCHOR_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="field">
+        <span>{event.mode === "pressure" ? "+ 이후부터 (h)" : "+ 경과 (h)"}</span>
+        <input
+          type="number"
+          step="0.5"
+          value={event.offsetHours}
+          onChange={(e) => update("offsetHours", e.target.value === "" ? "" : Number(e.target.value))}
+        />
+      </div>
+      {event.mode === "pressure" ? (
+        <div className="field">
+          <span>압력이 이 값 이하가 되면 (Torr)</span>
+          <VacuumPressureInput value={event.pressureTorr} onChange={(value) => update("pressureTorr", value)} defaultExponent={defaultExponent} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function sanitizeSwitchEvent(event, fallback) {
+  return {
+    mode: event.mode === "pressure" ? "pressure" : "time",
+    anchor: event.anchor ?? fallback.anchor,
+    offsetHours: numOrFallback(event.offsetHours, fallback.offsetHours),
+    pressureTorr: numOrFallback(event.pressureTorr, fallback.pressureTorr),
+  };
+}
 
 // 입력칸을 지우고 새로 타이핑하는 동안(값이 "")에도 계산이 깨지지 않도록, 계산에 쓸 때만
 // 안전하게 숫자로 바꿉니다. 빈 값이면 지정한 기본값을 대신 씁니다.
@@ -68,15 +129,12 @@ function formatNumber(value, digits = 3) {
   return n.toLocaleString("ko-KR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-function formatExp(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n.toExponential(2) : "-";
-}
 
+// 현장 표준 베이크아웃(120°C 72h: 승온 8h → 유지 48h → 냉각 16h)을 기본값으로 둡니다.
 const DEFAULT_BAKING_CONFIG = {
-  heating: { startTemp: 24, targetTemp: 120, duration: 6 },
+  heating: { startTemp: 24, targetTemp: 120, duration: 8 },
   holding: { temperature: 120, duration: 48 },
-  cooling: { targetTemp: 24, duration: 24 },
+  cooling: { targetTemp: 24, duration: 16 },
 };
 
 export default function VacuumCalculator({ onBack }) {
@@ -126,8 +184,10 @@ export default function VacuumCalculator({ onBack }) {
     holding: { ...DEFAULT_BAKING_CONFIG.holding },
     cooling: { ...DEFAULT_BAKING_CONFIG.cooling },
   });
-  // 터보+러핑 세트는 항상 "냉각 시작 3시간 전"에 함께 떼어냅니다. 사용자가 별도로 시점을
-  // 고를 필요가 없도록 고정했습니다 — buildBaseSimulationConfig 참고.
+  // 터보→이온펌프 전환 시점(전부 사용자 입력)과 냉각 후 상온 관찰 시간
+  const [ionOnEvent, setIonOnEvent] = useState({ ...DEFAULT_ION_PUMP_ON_EVENT });
+  const [turboCloseEvent, setTurboCloseEvent] = useState({ ...DEFAULT_TURBO_CLOSE_EVENT });
+  const [observationHours, setObservationHours] = useState(DEFAULT_OBSERVATION_HOURS);
 
   const [simulationResult, setSimulationResult] = useState(null);
   const [simulationError, setSimulationError] = useState("");
@@ -376,13 +436,18 @@ export default function VacuumCalculator({ onBack }) {
     // STEP 파일이 없을 때는 기본값 사용: 기본 체적 10L
     const volumeLiters = totalVolumeLiters > 0 ? totalVolumeLiters + beamlineVolumeLiters : 10 + beamlineVolumeLiters;
 
-    // 터보+러핑 해체는 시각이 아니라 압력이 TURBO_DETACH_PRESSURE_TORR(2e-8 Torr) 이하로
-    // 내려가면 simulateFullVacuumProcess 내부에서 자동으로 판단합니다.
+    // 터보→이온펌프 전환은 사용자가 지정한 시점/조건 그대로 실행합니다(자동 판단 없음).
+    // 터보는 대마다 자기 배관으로 붙는다고 보고 1대 규격 × 대수로 넘깁니다.
     return {
       volumeLiters,
       surfaces,
       roughingSpeedLps,
-      turboSpeedLps,
+      turboUnitSpeedLps: turboModel.speedLps ?? 0,
+      turboCount: safeTurboQuantity,
+      ionPumpOnEvent: sanitizeSwitchEvent(ionOnEvent, DEFAULT_ION_PUMP_ON_EVENT),
+      turboCloseEvent: sanitizeSwitchEvent(turboCloseEvent, DEFAULT_TURBO_CLOSE_EVENT),
+      observationHours: Math.max(0, numOrFallback(observationHours, DEFAULT_OBSERVATION_HOURS)),
+      targetPressureTorr,
       pipeDiameterCm: safeTurboPipeDiameterCm / 10, // mm → cm 변환
       pipeLengthCm: safeTurboPipeLengthCm / 10, // mm → cm 변환
       baking: sanitizedBaking,
@@ -398,11 +463,11 @@ export default function VacuumCalculator({ onBack }) {
     const baseConfig = buildBaseSimulationConfig();
 
     try {
-      const result = simulateFullVacuumProcess({
-        ...baseConfig,
-        ionPumpSpeedLpsTotal: Math.max(ionPumpTotalSpeed, 0.001),
-        targetPressureTorr,
-      });
+      // 기준값 + 불확실 상수 범위(낙관/비관 코너 + 상수별 민감도)를 함께 계산
+      const result = simulateVacuumProcessRange(
+        { ...baseConfig, ionPumpSpeedLpsTotal: Math.max(ionPumpTotalSpeed, 0.001), targetPressureTorr },
+        { sensitivity: true },
+      );
       setSimulationResult(result);
     } catch (error) {
       setSimulationError(error instanceof Error ? error.message : "시뮬레이션 계산 중 오류가 발생했습니다.");
@@ -743,6 +808,44 @@ export default function VacuumCalculator({ onBack }) {
               </div>
             </div>
 
+            <h3>터보 → 이온펌프 전환 (직접 지정)</h3>
+            <p className="graph-text">
+              시뮬레이션이 압력을 보고 알아서 기다리거나 이온펌프를 강제로 켜지 않습니다. 지정한 시점/조건 그대로 실행하고, 너무
+              이르면 압력이 튀거나 정체되는 것이 결과에 그대로 나옵니다. 압력 조건을 끝내 못 맞추면 "미실행"으로 표시됩니다.
+            </p>
+            <SwitchEventFields
+              title="이온펌프 ON"
+              event={ionOnEvent}
+              defaultExponent={-6}
+              onChange={(next) => {
+                setIonOnEvent(next);
+                setSimulationResult(null);
+              }}
+            />
+            <SwitchEventFields
+              title="터보 밸브 닫기"
+              event={turboCloseEvent}
+              defaultExponent={-8}
+              onChange={(next) => {
+                setTurboCloseEvent(next);
+                setSimulationResult(null);
+              }}
+            />
+            <div className="load-shape-fields">
+              <div className="field">
+                <span>냉각 후 상온 관찰 시간 (h) — 도달 여부·최종압 판정 구간</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={observationHours}
+                  onChange={(event) => {
+                    setObservationHours(event.target.value === "" ? "" : Number(event.target.value));
+                    setSimulationResult(null);
+                  }}
+                />
+              </div>
+            </div>
+
           </section>
         </div>
 
@@ -785,23 +888,32 @@ export default function VacuumCalculator({ onBack }) {
                       {activeIonPumpEntries.map((entry) => ionPumpLabel(entry.pumpModel)).join(", ")})
                     </strong>
                   </div>
-                  <div className="load-preview-metric">
-                    <span>목표 압력 도달까지</span>
-                    <strong>
-                      {simulationResult.targetReachedHour != null
-                        ? `${formatNumber(simulationResult.targetReachedHour, 1)} 시간`
-                        : "시뮬레이션 구간 내 미도달"}
-                    </strong>
-                  </div>
-                  <div className="load-preview-metric">
-                    <span>최종 도달 압력</span>
-                    <strong>{formatExp(simulationResult.finalPressureTorr)} Torr</strong>
-                  </div>
                 </div>
 
-                <VacuumFullProcessSimulation simulation={simulationResult} targetPressureTorr={targetPressureTorr} />
+                <VacuumRangeSummary result={simulationResult} />
+
+                <VacuumFullProcessSimulation
+                  simulation={simulationResult.nominal}
+                  band={simulationResult.band}
+                  targetPressureTorr={simulationResult.nominal.targetPressureTorr}
+                />
               </>
             ) : null}
+          </section>
+
+          <section className="card load-card">
+            <h2>Step 6 · 설계 비교표 (유지시간 × 이온펌프 규격 × 터보 대수)</h2>
+            <VacuumDesignSweep
+              buildBaseConfig={() => ({ ...buildBaseSimulationConfig(), targetPressureTorr })}
+              ionTotalSpeedFor={(unitSpeedLps, count, portSizeKey) => {
+                const port = CF_PORT_SIZES.find((p) => p.key === portSizeKey) ?? CF_PORT_SIZES[0];
+                return combineIonAndNegSpeed(count * ionPumpEffectiveSpeed(unitSpeedLps, port.insideDiameterMm), includeNeg);
+              }}
+              defaultIonCount={activeIonPumpEntries.length}
+              defaultPortSizeKey={activeIonPumpEntries[0]?.portSizeKey ?? DEFAULT_ION_PUMP_PORT_SIZE_KEY}
+              defaultTurboCount={safeTurboQuantity}
+              defaultHoldingHours={bakingConfig.holding.duration}
+            />
           </section>
         </div>
       </div>

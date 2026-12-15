@@ -36,13 +36,17 @@ function formatHours(value) {
   return `${(value / 24).toFixed(1)}일`;
 }
 
-function VacuumFullProcessSimulation({ simulation, targetPressureTorr }) {
+// band: [{t, min, max}] — 불확실 상수 범위(여러 파라미터 세트)의 시점별 최소~최대 압력(선택)
+function VacuumFullProcessSimulation({ simulation, targetPressureTorr, band = null }) {
   const [sliderIndex, setSliderIndex] = useState(0);
 
   const { timeSeries, stageBoundaries, turboDetachHour, ionPumpActivationHour } = simulation;
 
   const maxT = timeSeries[timeSeries.length - 1]?.t ?? 1;
   const logValues = timeSeries.map((point) => safeLog10(point.pressure));
+  (band ?? []).forEach((point) => {
+    logValues.push(safeLog10(point.min), safeLog10(point.max));
+  });
   const minLog = Math.min(...logValues);
   const maxLog = Math.max(...logValues, safeLog10(760));
 
@@ -87,6 +91,17 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr }) {
     })
     .join(" ");
 
+  const bandPath = band?.length
+    ? [
+        ...band.map((point, index) => `${index === 0 ? "M" : "L"}${xScale(point.t).toFixed(1)},${yScale(safeLog10(point.max)).toFixed(1)}`),
+        ...band
+          .slice()
+          .reverse()
+          .map((point) => `L${xScale(point.t).toFixed(1)},${yScale(safeLog10(point.min)).toFixed(1)}`),
+        "Z",
+      ].join(" ")
+    : null;
+
   const targetY = yScale(safeLog10(targetPressureTorr));
   const selectedPoint = timeSeries[sliderIndex] ?? timeSeries[0];
   const markerX = xScale(selectedPoint.t);
@@ -103,7 +118,10 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr }) {
       <div className="vacuum-sim__legend">
         <span><span className="vacuum-sim__swatch" style={{ background: "#38bdf8" }} /> 압력 (좌측 축, 로그)</span>
         <span><span className="vacuum-sim__swatch" style={{ background: "#fb923c" }} /> 온도 (우측 축)</span>
-        <span><span className="vacuum-sim__swatch" style={{ background: "#f87171" }} /> 터보+러핑 분리 시점</span>
+        {bandPath ? (
+          <span><span className="vacuum-sim__swatch" style={{ background: "rgba(56,189,248,0.3)" }} /> 불확실 상수 범위</span>
+        ) : null}
+        <span><span className="vacuum-sim__swatch" style={{ background: "#f87171" }} /> 터보 밸브 닫기 시작</span>
         <span><span className="vacuum-sim__swatch" style={{ background: "#5eead4" }} /> 이온펌프 액티베이션</span>
       </div>
 
@@ -134,6 +152,7 @@ function VacuumFullProcessSimulation({ simulation, targetPressureTorr }) {
         {/* 온도 곡선 (우측 축) */}
         <path d={temperaturePath} fill="none" stroke="#fb923c" strokeWidth="1.5" strokeDasharray="5 3" opacity="0.85" />
         {/* 압력 곡선 (좌측 축, 메인) */}
+        {bandPath ? <path d={bandPath} fill="rgba(56,189,248,0.22)" stroke="none" /> : null}
         <path d={pressurePath} fill="none" stroke="#38bdf8" strokeWidth="2.5" />
 
         <line x1={xScale(selectedPoint.t)} y1={MARGIN.top} x2={xScale(selectedPoint.t)} y2={CHART_HEIGHT - MARGIN.bottom} stroke="#facc15" strokeWidth="1" strokeDasharray="2 2" opacity="0.6" />
